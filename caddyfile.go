@@ -72,6 +72,7 @@ func parseHandlerDirectives(helper httpcaddyfile.Helper) (caddyhttp.MiddlewareHa
 //	        key         <string>
 //	        window      <duration>
 //	        events      <max_events>
+//	        max_keys    <int>
 //	        algorithm   <ring_buffer|sliding_window|gcra>
 //	        ipv4_prefix <bits>
 //	        ipv6_prefix <bits>
@@ -167,6 +168,19 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 							return d.Errf("invalid ipv6_prefix integer '%s': %v", d.Val(), err)
 						}
 						zone.IPv6Prefix = prefix
+
+					case "max_keys":
+						if !d.NextArg() {
+							return d.ArgErr()
+						}
+						if zone.MaxKeys != 0 {
+							return d.Errf("zone max keys already specified: %v", zone.MaxKeys)
+						}
+						maxKeys, err := strconv.Atoi(d.Val())
+						if err != nil {
+							return d.Errf("invalid max keys integer '%s': %v", d.Val(), err)
+						}
+						zone.MaxKeys = maxKeys
 
 					case "match":
 						matcherSet, err := caddyhttp.ParseCaddyfileNestedMatcherSet(d)
