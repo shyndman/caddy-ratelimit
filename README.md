@@ -50,7 +50,7 @@ A zone is synonymous with a rate limit, being a number of events per duration. B
 
 Each zone may optionally filter the requests it applies to by specifying [request matchers](https://caddyserver.com/docs/modules/http#servers/routes/match).
 
-Unlike nginx's rate limit module, this one does not require you to set a memory bound. Instead, rate limiters are scanned every so often and expired ones are deleted so their memory can be recovered by the garbage collector: Caddy does not drop rate limiters on the floor and forget events like nginx does.
+Unlike nginx's rate limit module, this one does not require careful memory tuning. Rate limiters are scanned every so often and expired ones are deleted so their memory can be recovered by the garbage collector. Each zone is bounded by `max_keys` (default 100000): when a zone is at capacity, expired rate limiters are reclaimed first, and only if none are expired are a few evicted to admit new keys.
 
 ### Distributed rate limiting
 
@@ -77,7 +77,9 @@ This is an HTTP handler module, so it can be used wherever `http.handlers` modul
 			"window": "",
 			"max_events": 0,
 			"ipv4_prefix": 0,
-			"ipv6_prefix": 0
+			"ipv6_prefix": 0,
+			"algorithm": "",
+			"max_keys": 0
 		}
 	],
 	"jitter": 0.0,
@@ -96,6 +98,10 @@ This is an HTTP handler module, so it can be used wherever `http.handlers` modul
 All fields are optional, but to be useful, you'll need to define at least one zone, and a zone requires `window` and `max_events` to be set. Keys can be static (no placeholders) or dynamic (with placeholders). Matchers can be used to filter requests that apply to a zone. Replace `<name>` with your RL zone's name.
 
 The `ipv4_prefix` and `ipv6_prefix` fields allow grouping rate limit keys by network subnet when the key resolves to an IP address. For example, setting `ipv6_prefix` to `64` will mask all IPv6 addresses to their `/64` network prefix, so all addresses within the same `/64` share a single rate limit bucket. This is useful for preventing abuse from clients cycling through many addresses within an IPv6 prefix. Each address family is configured independently; when a prefix is not set (or `0`), addresses of that family are treated individually as usual.
+
+Algorithm selects the rate limiting implementation for a zone: `ring_buffer` (default; exact, O(max_events) memory per key), `sliding_window` (~56 bytes per key, slight approximation), or `gcra` (~32 bytes per key, exact).
+
+Max keys bounds how many distinct keys (rate limiters) a zone holds in memory. The default is 100000.
 
 To enable distributed RL, set `distributed` to a non-null object. The default read and write intervals are 5s, but you should tune these for your individual deployments.
 
@@ -150,6 +156,8 @@ rate_limit {
 		events      <max_events>
 		ipv4_prefix <bits>
 		ipv6_prefix <bits>
+		algorithm   <ring_buffer|sliding_window|gcra>
+		max_keys    <int>
 	}
 	distributed {
 		read_interval  <duration>
