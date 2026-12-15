@@ -1,3 +1,5 @@
+// This file defines cardinality-safe Prometheus metrics collectors for rate
+// limiting, with zone-level aggregates by default and opt-in per-key labels.
 package caddyrl
 
 import (
@@ -259,7 +261,8 @@ func (mc *metricsCollector) updateKeysCount(zone string, count int) {
 	gm.keysTotal.WithLabelValues(zone).Set(float64(count))
 }
 
-// recordBan records a newly activated ban/lockout for a zone (and per-key when opted in).
+// recordBan records a newly activated ban/lockout for a zone (and per-key when opted in)
+// and immediately increments the active_bans gauge.
 func (mc *metricsCollector) recordBan(zone, key string) {
 	gm := getGlobalMetrics()
 	if !mc.enabled || gm == nil {
@@ -270,6 +273,18 @@ func (mc *metricsCollector) recordBan(zone, key string) {
 	if mc.includeKey() {
 		gm.bansTotal.WithLabelValues(zone, key).Inc()
 	}
+	gm.activeBans.WithLabelValues(zone).Inc()
+}
+
+// recordBanExpired decrements active_bans when an active ban is observed to
+// have expired on a request (the background sweeper also reconciles exact counts).
+func (mc *metricsCollector) recordBanExpired(zone string) {
+	gm := getGlobalMetrics()
+	if !mc.enabled || gm == nil {
+		return
+	}
+
+	gm.activeBans.WithLabelValues(zone).Dec()
 }
 
 // recordConfig records the configuration of a rate limit zone (called once during provision)

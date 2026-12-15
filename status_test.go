@@ -194,6 +194,16 @@ func TestStatusCaptureWriterPassthrough(t *testing.T) {
 		}
 	})
 
+	t.Run("Informational103ThenHandlerError", func(t *testing.T) {
+		base := newFullFeatureResponseWriter()
+		scw := newStatusCaptureWriter(base)
+		scw.WriteHeader(http.StatusEarlyHints)
+		err := caddyhttp.Error(http.StatusUnauthorized, errors.New("denied"))
+		if got := scw.resolvedStatus(err); got != http.StatusUnauthorized {
+			t.Fatalf("expected 401 from HandlerError after 103 Early Hints, got %d", got)
+		}
+	})
+
 	t.Run("SwitchingProtocols101Captured", func(t *testing.T) {
 		base := newFullFeatureResponseWriter()
 		scw := newStatusCaptureWriter(base)

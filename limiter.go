@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// This file defines the rateLimiter algorithm interface, shared ban/lockout
+// state transitions, and the atomic clock hook used across the package.
 package caddyrl
 
 import (
@@ -58,13 +60,14 @@ type rateLimiter interface {
 	// resetUnsynced clears all recorded events without acquiring the lock.
 	resetUnsynced()
 
-	// banUntilUnsynced returns the ban expiration timestamp (zero if not banned).
-	// Caller must hold getLock().
-	banUntilUnsynced() time.Time
+	// remainingBanUnsynced returns remaining ban duration if active at time t,
+	// or clears an expired ban and reports expired=true. Caller must hold getLock().
+	remainingBanUnsynced(t time.Time) (wait time.Duration, expired bool)
 
-	// setBanUntilUnsynced sets or clears the ban expiration timestamp.
+	// armBanUnsynced sets a ban for banDuration starting at t if no ban is
+	// currently active at t, returning true only when a new ban is armed.
 	// Caller must hold getLock().
-	setBanUntilUnsynced(until time.Time)
+	armBanUnsynced(t time.Time, banDuration time.Duration) bool
 
 	// MaxEvents returns the configured maximum number of events.
 	MaxEvents() int
@@ -95,88 +98,98 @@ type rateLimiter interface {
 }
 
 // banState stores an optional ban expiration timestamp on a rateLimiter.
-// All accesses must be guarded by the owning limiter's mutex.
+// All methods require the caller to hold the owning limiter's mutex.
 type banState struct {
 	banUntil time.Time
 }
 
-func (b *banState) banUntilUnsynced() time.Time {
-	return b.banUntil
+func (b *banState) remainingBanUnsynced(t time.Time) (wait time.Duration, expired bool) {
+	if b.banUntil.IsZero() {
+		return 0, false
+	}
+	if t.Before(b.banUntil) {
+		return b.banUntil.Sub(t), false
+	}
+	b.banUntil = time.Time{}
+	return 0, true
 }
 
-func (b *banState) setBanUntilUnsynced(until time.Time) {
-	b.banUntil = until
+func (b *banState) armBanUnsynced(t time.Time, banDuration time.Duration) bool {
+	if banDuration <= 0 {
+		return false
+	}
+	if !b.banUntil.IsZero() && t.Before(b.banUntil) {
+		return false
+	}
+	b.banUntil = t.Add(banDuration)
+	return true
+}
+
+// armAndResetUnsynced arms a ban if not already active and resets the
+// underlying detection window so the client starts fresh once the ban expires.
+func armAndResetUnsynced(rl rateLimiter, t time.Time, banDuration time.Duration) bool {
+	if !rl.armBanUnsynced(t, banDuration) {
+		return false
+	}
+	rl.resetUnsynced()
+	return true
 }
 
 // allowOrBan enforces a pre-handler rate limit and optional ban duration.
-// If allowed, wait is 0. If rejected, wait is the remaining wait or ban
-// duration; activeBan indicates the client was already banned, and newlyBanned
-// indicates this request tripped a fresh ban.
-func allowOrBan(rl rateLimiter, banDuration time.Duration) (wait time.Duration, newlyBanned bool, activeBan bool) {
+// wait == 0 means the request is allowed; wait > 0 means rejected.
+// newlyBanned reports that this call armed a fresh ban; expiredBan reports
+// that a previously active ban expired during this check.
+func allowOrBan(rl rateLimiter, banDuration time.Duration) (wait time.Duration, newlyBanned, expiredBan bool) {
 	mu := rl.getLock()
 	mu.Lock()
 	defer mu.Unlock()
 
 	t := now()
-	if until := rl.banUntilUnsynced(); !until.IsZero() {
-		if t.Before(until) {
-			return until.Sub(t), false, true
-		}
-		rl.setBanUntilUnsynced(time.Time{})
+	if wait, expiredBan = rl.remainingBanUnsynced(t); wait > 0 {
+		return wait, false, false
 	}
 
-	wait = rl.whenUnsynced(t)
-	if wait == 0 {
-		return 0, false, false
+	if wait = rl.whenUnsynced(t); wait == 0 {
+		return 0, false, expiredBan
 	}
 
-	if banDuration > 0 {
-		rl.setBanUntilUnsynced(t.Add(banDuration))
-		rl.resetUnsynced()
-		return banDuration, true, false
+	if armAndResetUnsynced(rl, t, banDuration) {
+		return banDuration, true, expiredBan
 	}
-	return wait, false, false
+	return wait, false, expiredBan
 }
 
 // checkLimiter performs a non-mutating up-front check for post-handler zones.
 // Returns wait > 0 if the key is currently banned or at/over its threshold.
-func checkLimiter(rl rateLimiter) (wait time.Duration, activeBan bool) {
+func checkLimiter(rl rateLimiter) (wait time.Duration, expiredBan bool) {
 	mu := rl.getLock()
 	mu.Lock()
 	defer mu.Unlock()
 
 	t := now()
-	if until := rl.banUntilUnsynced(); !until.IsZero() {
-		if t.Before(until) {
-			return until.Sub(t), true
-		}
-		rl.setBanUntilUnsynced(time.Time{})
+	if wait, expiredBan = rl.remainingBanUnsynced(t); wait > 0 {
+		return wait, false
 	}
-
-	return rl.checkUnsynced(t), false
+	return rl.checkUnsynced(t), expiredBan
 }
 
 // recordLimiterEvent records a matching post-handler response event and arms a
-// ban if the threshold is reached and banDuration > 0. Returns true if a fresh
-// ban was armed by this call. Active bans are not extended.
-func recordLimiterEvent(rl rateLimiter, banDuration time.Duration) (newlyBanned bool) {
+// ban if the threshold is reached and banDuration > 0. Active bans are never
+// extended.
+func recordLimiterEvent(rl rateLimiter, banDuration time.Duration) (newlyBanned, expiredBan bool) {
 	mu := rl.getLock()
 	mu.Lock()
 	defer mu.Unlock()
 
 	t := now()
-	if until := rl.banUntilUnsynced(); !until.IsZero() {
-		if t.Before(until) {
-			return false
-		}
-		rl.setBanUntilUnsynced(time.Time{})
+	if wait, exp := rl.remainingBanUnsynced(t); wait > 0 {
+		return false, false
+	} else {
+		expiredBan = exp
 	}
 
-	tripped := rl.recordUnsynced(t)
-	if tripped && banDuration > 0 {
-		rl.setBanUntilUnsynced(t.Add(banDuration))
-		rl.resetUnsynced()
-		return true
+	if rl.recordUnsynced(t) && armAndResetUnsynced(rl, t, banDuration) {
+		return true, expiredBan
 	}
-	return false
+	return false, expiredBan
 }

@@ -12,19 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package caddyrl implements HTTP rate limiting for Caddy.
+// This file parses and evaluates HTTP response status code filters (exact codes
+// and inclusive ranges) for post-handler rate limit zones.
 package caddyrl
 
 import (
-	"bufio"
-	"errors"
 	"fmt"
-	"io"
-	"net"
-	"net/http"
 	"strconv"
 	"strings"
+)
 
-	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+const (
+	minHTTPStatus = 100
+	maxHTTPStatus = 599
 )
 
 // statusRange represents an inclusive HTTP status code range [min, max].
@@ -48,42 +49,14 @@ func parseStatusMatcher(specs []string) (statusMatcher, error) {
 
 	ranges := make([]statusRange, 0, len(specs))
 	for _, raw := range specs {
-		spec := strings.TrimSpace(raw)
-		if spec == "" {
-			return statusMatcher{}, fmt.Errorf("empty status code specification")
+		r, err := parseStatusSpec(raw)
+		if err != nil {
+			return statusMatcher{}, err
 		}
-
-		if loStr, hiStr, isRange := strings.Cut(spec, "-"); isRange {
-			lo, err := parseHTTPStatusCode(loStr)
-			if err != nil {
-				return statusMatcher{}, fmt.Errorf("invalid status range %q: %w", raw, err)
-			}
-			hi, err := parseHTTPStatusCode(hiStr)
-			if err != nil {
-				return statusMatcher{}, fmt.Errorf("invalid status range %q: %w", raw, err)
-			}
-			if lo > hi {
-				return statusMatcher{}, fmt.Errorf("invalid status range %q: start %d is greater than end %d", raw, lo, hi)
-			}
-			ranges = append(ranges, statusRange{min: lo, max: hi})
-		} else {
-			code, err := parseHTTPStatusCode(spec)
-			if err != nil {
-				return statusMatcher{}, fmt.Errorf("invalid status code %q: %w", raw, err)
-			}
-			ranges = append(ranges, statusRange{min: code, max: code})
-		}
+		ranges = append(ranges, r)
 	}
 
 	return statusMatcher{ranges: ranges}, nil
-}
-
-func parseHTTPStatusCode(s string) (int, error) {
-	code, err := strconv.Atoi(s)
-	if err != nil || code < 100 || code > 599 {
-		return 0, fmt.Errorf("must be an HTTP status code between 100 and 599")
-	}
-	return code, nil
 }
 
 func (m statusMatcher) enabled() bool {
@@ -99,104 +72,38 @@ func (m statusMatcher) match(code int) bool {
 	return false
 }
 
-// statusCaptureWriter wraps an http.ResponseWriter to observe the final HTTP
-// status code without buffering the body, while preserving standard streaming
-// and connection-upgrade interfaces (http.Flusher, http.Hijacker, http.Pusher,
-// io.ReaderFrom, and http.ResponseController unwrapping).
-type statusCaptureWriter struct {
-	w           http.ResponseWriter
-	statusCode  int
-	wroteHeader bool
-}
+func parseStatusSpec(raw string) (statusRange, error) {
+	spec := strings.TrimSpace(raw)
+	if spec == "" {
+		return statusRange{}, fmt.Errorf("empty status code specification")
+	}
 
-func newStatusCaptureWriter(w http.ResponseWriter) *statusCaptureWriter {
-	return &statusCaptureWriter{w: w}
-}
-
-func (scw *statusCaptureWriter) Header() http.Header {
-	return scw.w.Header()
-}
-
-func (scw *statusCaptureWriter) WriteHeader(code int) {
-	if !scw.wroteHeader {
-		scw.statusCode = code
-		// 1xx informational responses (except 101 Switching Protocols) are not final.
-		if code < 100 || code > 199 || code == http.StatusSwitchingProtocols {
-			scw.wroteHeader = true
+	if loStr, hiStr, isRange := strings.Cut(spec, "-"); isRange {
+		lo, err := parseHTTPStatusCode(loStr)
+		if err != nil {
+			return statusRange{}, fmt.Errorf("invalid status range %q: %w", raw, err)
 		}
+		hi, err := parseHTTPStatusCode(hiStr)
+		if err != nil {
+			return statusRange{}, fmt.Errorf("invalid status range %q: %w", raw, err)
+		}
+		if lo > hi {
+			return statusRange{}, fmt.Errorf("invalid status range %q: start %d is greater than end %d", raw, lo, hi)
+		}
+		return statusRange{min: lo, max: hi}, nil
 	}
-	scw.w.WriteHeader(code)
-}
 
-func (scw *statusCaptureWriter) Write(b []byte) (int, error) {
-	if !scw.wroteHeader {
-		scw.statusCode = http.StatusOK
-		scw.wroteHeader = true
-	}
-	return scw.w.Write(b)
-}
-
-func (scw *statusCaptureWriter) ReadFrom(r io.Reader) (int64, error) {
-	if !scw.wroteHeader {
-		scw.statusCode = http.StatusOK
-		scw.wroteHeader = true
-	}
-	if rf, ok := scw.w.(io.ReaderFrom); ok {
-		return rf.ReadFrom(r)
-	}
-	return io.Copy(scw.w, r)
-}
-
-// Unwrap returns the underlying http.ResponseWriter for http.ResponseController.
-func (scw *statusCaptureWriter) Unwrap() http.ResponseWriter {
-	return scw.w
-}
-
-// Flush implements http.Flusher.
-func (scw *statusCaptureWriter) Flush() {
-	_ = http.NewResponseController(scw.w).Flush()
-}
-
-// FlushError supports http.ResponseController.Flush without masking errors.
-func (scw *statusCaptureWriter) FlushError() error {
-	return http.NewResponseController(scw.w).Flush()
-}
-
-// Hijack implements http.Hijacker for WebSocket and protocol upgrades.
-func (scw *statusCaptureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return http.NewResponseController(scw.w).Hijack()
-}
-
-// Push implements http.Pusher.
-func (scw *statusCaptureWriter) Push(target string, opts *http.PushOptions) error {
-	if pusher, ok := scw.w.(http.Pusher); ok {
-		return pusher.Push(target, opts)
-	}
-	return http.ErrNotSupported
-}
-
-// resolvedStatus returns the effective HTTP status code produced by the
-// downstream handler chain, accounting for both direct ResponseWriter writes
-// and returned caddyhttp.HandlerError values.
-func (scw *statusCaptureWriter) resolvedStatus(err error) int {
-	if scw.statusCode != 0 {
-		return scw.statusCode
-	}
+	code, err := parseHTTPStatusCode(spec)
 	if err != nil {
-		var handlerErr caddyhttp.HandlerError
-		if errors.As(err, &handlerErr) && handlerErr.StatusCode > 0 {
-			return handlerErr.StatusCode
-		}
-		return http.StatusInternalServerError
+		return statusRange{}, fmt.Errorf("invalid status code %q: %w", raw, err)
 	}
-	return http.StatusOK
+	return statusRange{min: code, max: code}, nil
 }
 
-// Interface guards
-var (
-	_ http.ResponseWriter = (*statusCaptureWriter)(nil)
-	_ http.Flusher        = (*statusCaptureWriter)(nil)
-	_ http.Hijacker       = (*statusCaptureWriter)(nil)
-	_ http.Pusher         = (*statusCaptureWriter)(nil)
-	_ io.ReaderFrom       = (*statusCaptureWriter)(nil)
-)
+func parseHTTPStatusCode(s string) (int, error) {
+	code, err := strconv.Atoi(s)
+	if err != nil || code < minHTTPStatus || code > maxHTTPStatus {
+		return 0, fmt.Errorf("must be an HTTP status code between %d and %d", minHTTPStatus, maxHTTPStatus)
+	}
+	return code, nil
+}

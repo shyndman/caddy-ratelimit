@@ -300,6 +300,9 @@ func TestBanDurationPostHandlerAndSweeper(t *testing.T) {
 	if v := testutil.ToFloat64(getGlobalMetrics().bansTotal.WithLabelValues("auth_fail_ban", "")); v != 1 {
 		t.Fatalf("expected bans_total=1, got %v", v)
 	}
+	if v := testutil.ToFloat64(getGlobalMetrics().activeBans.WithLabelValues("auth_fail_ban")); v != 1 {
+		t.Fatalf("expected active_bans=1 immediately on ban activation, got %v", v)
+	}
 
 	// 4th request is immediately rejected up-front with Retry-After ~900s.
 	req, _ := newTestRequest(http.MethodGet, "http://example.com/login", "203.0.113.10:1234")
@@ -601,5 +604,150 @@ func TestCleanupRemovesProvisionedZones(t *testing.T) {
 	// Second Cleanup must be a no-op (must not panic with negative refcount).
 	if err := h.Cleanup(); err != nil {
 		t.Fatalf("second Cleanup failed: %v", err)
+	}
+}
+
+func TestPostHandlerAllAlgorithmsAndZeroMaxEvents(t *testing.T) {
+	for _, algo := range []string{"ring_buffer", "sliding_window", "gcra"} {
+		t.Run(algo, func(t *testing.T) {
+			initTime()
+
+			zone := makeZone(t, &RateLimit{
+				Algorithm:   algo,
+				Key:         "client-1",
+				MaxEvents:   2,
+				Window:      caddy.Duration(60 * time.Second),
+				BanDuration: caddy.Duration(5 * time.Minute),
+				Status:      []string{"401"},
+			})
+			h := Handler{rateLimits: []*RateLimit{zone}, logger: zap.NewNop()}
+
+			for i := 0; i < 2; i++ {
+				req, _ := newTestRequest(http.MethodGet, "http://example.com/", "203.0.113.10:1234")
+				_ = h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+					w.WriteHeader(http.StatusUnauthorized)
+					return nil
+				}))
+			}
+
+			req, _ := newTestRequest(http.MethodGet, "http://example.com/", "203.0.113.10:1234")
+			rec := httptest.NewRecorder()
+			err := h.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+				t.Fatal("downstream must not be called while banned")
+				return nil
+			}))
+			var herr caddyhttp.HandlerError
+			if !errors.As(err, &herr) || herr.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("expected 429 for %s, got %v", algo, err)
+			}
+			if got := rec.Header().Get("Retry-After"); got != "300" {
+				t.Fatalf("expected Retry-After 300 for %s, got %q", algo, got)
+			}
+		})
+	}
+
+	t.Run("zero_max_events_fails_closed", func(t *testing.T) {
+		initTime()
+		zone := makeZone(t, &RateLimit{
+			Key:       "client-1",
+			MaxEvents: 0,
+			Window:    caddy.Duration(60 * time.Second),
+			Status:    []string{"401"},
+		})
+		h := Handler{rateLimits: []*RateLimit{zone}, logger: zap.NewNop()}
+
+		req, _ := newTestRequest(http.MethodGet, "http://example.com/", "203.0.113.10:1234")
+		rec := httptest.NewRecorder()
+		err := h.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			t.Fatal("downstream must not be called when max_events == 0")
+			return nil
+		}))
+		var herr caddyhttp.HandlerError
+		if !errors.As(err, &herr) || herr.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 fail-closed, got %v", err)
+		}
+	})
+}
+
+func TestDistributedBanAndPostHandlerCheck(t *testing.T) {
+	initTime()
+	resetGlobalMetrics()
+	reg := prometheus.NewPedanticRegistry()
+	if err := registerMetrics(reg); err != nil {
+		t.Fatalf("registerMetrics: %v", err)
+	}
+
+	preZone := makeZone(t, &RateLimit{
+		ZoneName:    "dist_pre",
+		Key:         "k1",
+		MaxEvents:   2,
+		Window:      caddy.Duration(60 * time.Second),
+		BanDuration: caddy.Duration(5 * time.Minute),
+	})
+	postZone := makeZone(t, &RateLimit{
+		ZoneName:  "dist_post",
+		Key:       "k1",
+		MaxEvents: 2,
+		Window:    caddy.Duration(60 * time.Second),
+		Status:    []string{"401"},
+	})
+
+	h := Handler{
+		rateLimits: []*RateLimit{preZone},
+		Distributed: &DistributedRateLimiting{
+			otherStates: []rlState{
+				{
+					Timestamp: now(),
+					Zones: map[string]map[string]rlStateValue{
+						"dist_pre":  {"k1": {Count: 2, OldestEvent: now()}},
+						"dist_post": {"k1": {Count: 2, OldestEvent: now()}},
+					},
+				},
+			},
+		},
+		logger:  zap.NewNop(),
+		metrics: newMetricsCollector(true, nil),
+	}
+
+	// Pre-handler distributed overflow arms ban once and does not extend on retry.
+	req, _ := newTestRequest(http.MethodGet, "http://example.com/", "203.0.113.10:1234")
+	rec := httptest.NewRecorder()
+	err := h.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		t.Fatal("should be rejected")
+		return nil
+	}))
+	var herr caddyhttp.HandlerError
+	if !errors.As(err, &herr) || herr.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %v", err)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "300" {
+		t.Fatalf("expected Retry-After 300, got %q", got)
+	}
+
+	advanceTime(60)
+	req, _ = newTestRequest(http.MethodGet, "http://example.com/", "203.0.113.10:1234")
+	rec = httptest.NewRecorder()
+	_ = h.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		t.Fatal("should still be banned")
+		return nil
+	}))
+	if got := rec.Header().Get("Retry-After"); got != "240" {
+		t.Fatalf("expected Retry-After 240 (no extension), got %q", got)
+	}
+	if v := testutil.ToFloat64(getGlobalMetrics().bansTotal.WithLabelValues("dist_pre", "")); v != 1 {
+		t.Fatalf("expected bans_total=1, got %v", v)
+	}
+
+	// Post-handler distributed up-front check rejects based on peer counts.
+	initTime()
+	h.rateLimits = []*RateLimit{postZone}
+	req, _ = newTestRequest(http.MethodGet, "http://example.com/", "203.0.113.10:1234")
+	rec = httptest.NewRecorder()
+	err = h.ServeHTTP(rec, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		t.Fatal("post-handler distributed check should reject up-front")
+		return nil
+	}))
+	if !errors.As(err, &herr) || herr.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 from distributed post-handler check, got %v", err)
 	}
 }

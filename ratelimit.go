@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// This file defines per-zone RateLimit configuration and the bounded
+// rateLimitersMap container (max_keys eviction, sweeps, and distributed snapshots).
 package caddyrl
 
 import (
@@ -120,7 +122,7 @@ func (rl *RateLimit) provision(ctx caddy.Context, name string) error {
 		return fmt.Errorf("ipv6_prefix must be between 0 and 128")
 	}
 	if rl.MaxKeys <= 0 {
-		rl.MaxKeys = 100_000
+		rl.MaxKeys = defaultMaxKeys
 	}
 
 	sm, err := parseStatusMatcher(rl.Status)
@@ -242,6 +244,9 @@ func (rlm *rateLimitersMap) getOrInsert(key string, maxEvents int, window time.D
 	return limiter
 }
 
+// defaultMaxKeys bounds distinct keys per zone when max_keys is not configured.
+const defaultMaxKeys = 100_000
+
 // capEvictBatch is how many entries makeRoom evicts when the sweep reclaims
 // nothing, keeping collateral damage to live limiters small.
 const capEvictBatch = 10
@@ -252,6 +257,9 @@ const capEvictBatch = 10
 // every request in the zone serializes behind them.
 const capSweepInterval = time.Second
 
+// capWarnInterval rate-limits at-cap warning logs to avoid log floods.
+const capWarnInterval = time.Minute
+
 // makeRoom frees space for a new key when the zone is at maxKeys: it sweeps
 // this zone's expired entries (at most once per capSweepInterval), and if the
 // map is still full it evicts a small random batch (map iteration order is
@@ -260,7 +268,8 @@ const capSweepInterval = time.Second
 // eviction is about as good as LRU against rotating-key attackers, who get
 // fresh buckets either way. The caller must hold limitersMu.
 func (rlm *rateLimitersMap) makeRoom() {
-	if t := now(); t.Sub(rlm.lastCapSweep) >= capSweepInterval {
+	t := now()
+	if t.Sub(rlm.lastCapSweep) >= capSweepInterval {
 		rlm.lastCapSweep = t
 		rlm.sweepUnsynced()
 	}
@@ -268,7 +277,6 @@ func (rlm *rateLimitersMap) makeRoom() {
 	if len(rlm.limiters) >= rlm.maxKeys {
 		// Prefer evicting non-banned entries so active lockouts survive
 		// rotating-key floods; bound the scan to keep eviction O(1).
-		t := now()
 		evicted := 0
 		scanned := 0
 		const maxNonBanScan = capEvictBatch * 4
@@ -276,10 +284,9 @@ func (rlm *rateLimitersMap) makeRoom() {
 			scanned++
 			mu := rl.getLock()
 			mu.Lock()
-			until := rl.banUntilUnsynced()
-			banned := !until.IsZero() && t.Before(until)
+			wait, _ := rl.remainingBanUnsynced(t)
 			mu.Unlock()
-			if banned && scanned <= maxNonBanScan {
+			if wait > 0 && scanned <= maxNonBanScan {
 				continue
 			}
 			delete(rlm.limiters, key)
@@ -290,8 +297,8 @@ func (rlm *rateLimitersMap) makeRoom() {
 		}
 	}
 
-	if rlm.logger != nil && now().Sub(rlm.lastCapWarn) >= time.Minute {
-		rlm.lastCapWarn = now()
+	if rlm.logger != nil && t.Sub(rlm.lastCapWarn) >= capWarnInterval {
+		rlm.lastCapWarn = t
 		rlm.logger.Warn("rate limit zone hit max_keys; making room for new keys",
 			zap.String("zone", rlm.zoneName),
 			zap.Int("max_keys", rlm.maxKeys))
@@ -327,13 +334,10 @@ func (rlm *rateLimitersMap) sweepUnsynced() (keysCount, activeBans int) {
 		mu := rl.getLock()
 		mu.Lock()
 
-		if until := rl.banUntilUnsynced(); !until.IsZero() {
-			if t.Before(until) {
-				activeBans++
-				mu.Unlock()
-				continue
-			}
-			rl.setBanUntilUnsynced(time.Time{})
+		if wait, _ := rl.remainingBanUnsynced(t); wait > 0 {
+			activeBans++
+			mu.Unlock()
+			continue
 		}
 
 		// Use countUnsynced to check if any events are still in the window.

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// This file implements the Generic Cell Rate Algorithm (GCRA) rate limiter.
 package caddyrl
 
 import (
@@ -72,34 +73,15 @@ func (g *gcraRateLimiter) When() time.Duration {
 }
 
 func (g *gcraRateLimiter) whenUnsynced(t time.Time) time.Duration {
-	if g.maxEvents == 0 {
-		return g.window // no events allowed
+	if wait := g.checkUnsynced(t); wait > 0 {
+		return wait
 	}
-	if g.window == 0 {
-		return 0 // all events allowed
+	if g.window > 0 {
+		if g.tat.Before(t) {
+			g.tat = t
+		}
+		g.tat = g.tat.Add(g.emissionInterval())
 	}
-
-	interval := g.emissionInterval()
-
-	// If TAT is zero (first request), or TAT is in the past, set it to now
-	newTAT := g.tat
-	if newTAT.Before(t) {
-		newTAT = t
-	}
-
-	// The burst offset is (maxEvents - 1) * interval, which allows exactly
-	// maxEvents events in a burst. This differs from using the full window
-	// (maxEvents * interval) which would allow maxEvents + 1.
-	burstOffset := time.Duration(g.maxEvents-1) * interval
-	allowAt := newTAT.Add(-burstOffset)
-
-	if t.Before(allowAt) {
-		// Too early — request would exceed the rate limit
-		return allowAt.Sub(t)
-	}
-
-	// Allow the event and advance TAT by one emission interval
-	g.tat = newTAT.Add(interval)
 	return 0
 }
 

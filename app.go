@@ -1,3 +1,5 @@
+// This file registers the global "rate_limit" Caddy app for package-wide
+// configuration such as opt-in per-key Prometheus metrics.
 package caddyrl
 
 import "github.com/caddyserver/caddy/v2"
