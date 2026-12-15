@@ -192,6 +192,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		if err != nil {
 			return fmt.Errorf("setting up rate limit %s: %v", rl.ZoneName, err)
 		}
+		rl.limitersMap.metricsEnabled.Store(h.metrics.enabled)
 		h.rateLimits = append(h.rateLimits, rl)
 
 		// Record configuration metrics
@@ -227,12 +228,18 @@ func (h *Handler) startSweeper() error {
 	return nil
 }
 
+type matchedPostZone struct {
+	rl  *RateLimit
+	key string
+}
+
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	startTime := time.Now()
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 
 	var matchedZone bool
 	var lastZoneName, lastKey string
+	var postZones []matchedPostZone
 
 	// iterate the slice, not the map, so the order is deterministic
 	for _, rl := range h.rateLimits {
@@ -254,47 +261,130 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 		key := repl.ReplaceAll(rl.Key, "")
 		key = applyNetworkPrefix(key, rl.IPv4Prefix, rl.IPv6Prefix)
 		lastKey = key
+
+		if rl.isPostHandler() {
+			// Up-front enforcement without inserting an entry for benign traffic.
+			if rl.MaxEvents == 0 {
+				h.recordDeclinedMetrics(startTime, rl.ZoneName, key)
+				return h.rateLimitExceeded(w, r, repl, rl.ZoneName, key, time.Duration(rl.Window))
+			}
+			if limiter, ok := rl.limitersMap.get(key); ok {
+				if dur, _ := checkLimiter(limiter); dur > 0 {
+					h.recordDeclinedMetrics(startTime, rl.ZoneName, key)
+					return h.rateLimitExceeded(w, r, repl, rl.ZoneName, key, dur)
+				}
+			}
+			postZones = append(postZones, matchedPostZone{rl: rl, key: key})
+			continue
+		}
+
 		limiter := rl.limitersMap.getOrInsert(key, rl.MaxEvents, time.Duration(rl.Window))
 
 		if h.Distributed == nil {
 			// internal rate limiter only
-			if dur := limiter.When(); dur > 0 {
-				// Record metrics for declined request
-				h.metrics.recordDeclinedRequest(rl.ZoneName, key)
-				h.metrics.recordRequestPerKey(rl.ZoneName, key)
-				h.metrics.recordProcessTimePerKey(time.Since(startTime), rl.ZoneName, key)
+			if dur, newlyBanned, _ := allowOrBan(limiter, time.Duration(rl.BanDuration)); dur > 0 {
+				if newlyBanned {
+					h.onBanActivated(r, rl.ZoneName, key, time.Duration(rl.BanDuration))
+				}
+				h.recordDeclinedMetrics(startTime, rl.ZoneName, key)
 				return h.rateLimitExceeded(w, r, repl, rl.ZoneName, key, dur)
 			}
 		} else {
 			// distributed rate limiting; add last known state of other instances
-			if err := h.distributedRateLimiting(w, r, repl, limiter, key, rl.ZoneName); err != nil {
+			if err := h.distributedRateLimiting(w, r, repl, limiter, key, rl.ZoneName, time.Duration(rl.BanDuration)); err != nil {
 				// Record metrics for declined request if it was a rate limit error
-				if caddyErr, ok := err.(caddyhttp.HandlerError); ok && caddyErr.StatusCode == http.StatusTooManyRequests {
-					h.metrics.recordDeclinedRequest(rl.ZoneName, key)
+				if h.metrics != nil {
+					if caddyErr, ok := err.(caddyhttp.HandlerError); ok && caddyErr.StatusCode == http.StatusTooManyRequests {
+						h.metrics.recordDeclinedRequest(rl.ZoneName, key)
+					}
+					h.metrics.recordRequestPerKey(rl.ZoneName, key)
+					h.metrics.recordProcessTimePerKey(time.Since(startTime), rl.ZoneName, key)
 				}
-				h.metrics.recordRequestPerKey(rl.ZoneName, key)
-				h.metrics.recordProcessTimePerKey(time.Since(startTime), rl.ZoneName, key)
 				return err
 			}
 		}
 
 		// Update keys count for this zone
-		rl.limitersMap.limitersMu.Lock()
-		keysCount := len(rl.limitersMap.limiters)
-		rl.limitersMap.limitersMu.Unlock()
-		h.metrics.updateKeysCount(rl.ZoneName, keysCount)
+		if h.metrics != nil {
+			h.metrics.updateKeysCount(rl.ZoneName, rl.limitersMap.len())
+		}
 	}
 
-	// Record request metrics - use per-key metrics if we matched a zone, otherwise use the general method
-	if matchedZone {
-		h.metrics.recordRequestPerKey(lastZoneName, lastKey)
-		h.metrics.recordProcessTimePerKey(time.Since(startTime), lastZoneName, lastKey)
-	} else {
-		h.metrics.recordRequest(false)
-		h.metrics.recordProcessTime(time.Since(startTime), false)
+	// Record request and processing-time metrics before invoking next.ServeHTTP
+	// so streaming or long-lived upgraded connections don't skew process_time_seconds.
+	if h.metrics != nil {
+		if matchedZone {
+			h.metrics.recordRequestPerKey(lastZoneName, lastKey)
+			h.metrics.recordProcessTimePerKey(time.Since(startTime), lastZoneName, lastKey)
+		} else {
+			h.metrics.recordRequest(false)
+			h.metrics.recordProcessTime(time.Since(startTime), false)
+		}
 	}
 
-	return next.ServeHTTP(w, r)
+	// Zero response-wrapping overhead when no post-handler zone applies.
+	if len(postZones) == 0 {
+		return next.ServeHTTP(w, r)
+	}
+
+	scw := newStatusCaptureWriter(w)
+	err := next.ServeHTTP(scw, r)
+	status := scw.resolvedStatus(err)
+
+	for _, pz := range postZones {
+		if !pz.rl.statusMatcher.match(status) {
+			continue
+		}
+		limiter := pz.rl.limitersMap.getOrInsert(pz.key, pz.rl.MaxEvents, time.Duration(pz.rl.Window))
+		if recordLimiterEvent(limiter, time.Duration(pz.rl.BanDuration)) {
+			h.onBanActivated(r, pz.rl.ZoneName, pz.key, time.Duration(pz.rl.BanDuration))
+		}
+		if h.metrics != nil {
+			h.metrics.updateKeysCount(pz.rl.ZoneName, pz.rl.limitersMap.len())
+		}
+	}
+
+	return err
+}
+
+func (h Handler) recordDeclinedMetrics(startTime time.Time, zoneName, key string) {
+	if h.metrics == nil {
+		return
+	}
+	h.metrics.recordDeclinedRequest(zoneName, key)
+	h.metrics.recordRequestPerKey(zoneName, key)
+	h.metrics.recordProcessTimePerKey(time.Since(startTime), zoneName, key)
+}
+
+func (h Handler) onBanActivated(r *http.Request, zoneName, key string, banDuration time.Duration) {
+	if h.metrics != nil {
+		h.metrics.recordBan(zoneName, key)
+	}
+
+	remoteIP, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteIP = r.RemoteAddr
+	}
+
+	if h.logger != nil {
+		logger := h.logger.With(
+			zap.String("zone", zoneName),
+			zap.Duration("ban_duration", banDuration),
+			zap.String("remote_ip", remoteIP),
+		)
+		if h.LogKey {
+			logger = logger.With(zap.String("key", key))
+		}
+		logger.Info("rate limit ban activated")
+	}
+
+	if h.events != nil {
+		h.events.Emit(h.ctx, "rate_limit_banned", map[string]any{
+			"zone":         zoneName,
+			"ban_duration": banDuration,
+			"remote_ip":    remoteIP,
+		})
+	}
 }
 
 // applyNetworkPrefix masks an IP address key to a network prefix if the
@@ -348,26 +438,30 @@ func (h *Handler) rateLimitExceeded(w http.ResponseWriter, r *http.Request, repl
 	}
 
 	// Create logger with common fields
-	logger := h.logger.With(
-		zap.String("zone", zoneName),
-		zap.Duration("wait", wait),
-		zap.String("remote_ip", remoteIP),
-	)
+	if h.logger != nil {
+		logger := h.logger.With(
+			zap.String("zone", zoneName),
+			zap.Duration("wait", wait),
+			zap.String("remote_ip", remoteIP),
+		)
 
-	// Conditionally add the key field
-	if h.LogKey {
-		logger = logger.With(zap.String("key", key))
+		// Conditionally add the key field
+		if h.LogKey {
+			logger = logger.With(zap.String("key", key))
+		}
+
+		// Log the rate limit exceeded message
+		logger.Info("rate limit exceeded")
 	}
 
-	// Log the rate limit exceeded message
-	logger.Info("rate limit exceeded")
-
 	// also emit event so user can configure custom responses to rate limit violations
-	h.events.Emit(h.ctx, "rate_limit_exceeded", map[string]any{
-		"zone":      zoneName,
-		"wait":      wait,
-		"remote_ip": remoteIP,
-	})
+	if h.events != nil {
+		h.events.Emit(h.ctx, "rate_limit_exceeded", map[string]any{
+			"zone":      zoneName,
+			"wait":      wait,
+			"remote_ip": remoteIP,
+		})
+	}
 
 	// make some information about this rate limit available
 	repl.Set("http.rate_limit.exceeded.name", zoneName)
@@ -419,8 +513,16 @@ func (s *globalSweeper) run() {
 	for {
 		select {
 		case <-ticker.C:
-			rateLimits.Range(func(_, value any) bool {
-				value.(*rateLimitersMap).sweep()
+			rateLimits.Range(func(key, value any) bool {
+				zoneName := key.(string)
+				rlm := value.(*rateLimitersMap)
+				keysCount, activeBans := rlm.sweep()
+				if rlm.metricsEnabled.Load() {
+					if gm := getGlobalMetrics(); gm != nil {
+						gm.keysTotal.WithLabelValues(zoneName).Set(float64(keysCount))
+						gm.activeBans.WithLabelValues(zoneName).Set(float64(activeBans))
+					}
+				}
 				return true
 			})
 		case <-s.stop:

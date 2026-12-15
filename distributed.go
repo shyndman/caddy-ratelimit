@@ -204,7 +204,21 @@ func (h Handler) syncDistributedRead(ctx context.Context) error {
 // distributedRateLimiting enforces limiter (keyed by rlKey) in consideration of all other instances in the cluster.
 // If the limit is exceeded, the response is prepared and the relevant error is returned. Otherwise, a reservation
 // is made in the local limiter and no error is returned.
-func (h Handler) distributedRateLimiting(w http.ResponseWriter, r *http.Request, repl *caddy.Replacer, limiter rateLimiter, rlKey, zoneName string) error {
+func (h Handler) distributedRateLimiting(w http.ResponseWriter, r *http.Request, repl *caddy.Replacer, limiter rateLimiter, rlKey, zoneName string, banDuration time.Duration) error {
+	// Check active local ban before consulting cluster state.
+	mu := limiter.getLock()
+	mu.Lock()
+	t := now()
+	if until := limiter.banUntilUnsynced(); !until.IsZero() {
+		if t.Before(until) {
+			wait := until.Sub(t)
+			mu.Unlock()
+			return h.rateLimitExceeded(w, r, repl, zoneName, rlKey, wait)
+		}
+		limiter.setBanUntilUnsynced(time.Time{})
+	}
+	mu.Unlock()
+
 	maxAllowed := limiter.MaxEvents()
 	window := limiter.Window()
 
@@ -230,7 +244,16 @@ func (h Handler) distributedRateLimiting(w http.ResponseWriter, r *http.Request,
 
 			// no point in counting more if we're already over
 			if totalCount >= maxAllowed {
-				return h.rateLimitExceeded(w, r, repl, zoneName, rlKey, oldestEvent.Add(window).Sub(now()))
+				wait := oldestEvent.Add(window).Sub(now())
+				if banDuration > 0 {
+					mu.Lock()
+					limiter.setBanUntilUnsynced(now().Add(banDuration))
+					limiter.resetUnsynced()
+					mu.Unlock()
+					h.onBanActivated(r, zoneName, rlKey, banDuration)
+					wait = banDuration
+				}
+				return h.rateLimitExceeded(w, r, repl, zoneName, rlKey, wait)
 			}
 		}
 	}
@@ -238,7 +261,6 @@ func (h Handler) distributedRateLimiting(w http.ResponseWriter, r *http.Request,
 	// add our own internal count (we do this at the end instead of the beginning
 	// so the critical section over this limiter's lock is smaller), and make the
 	// reservation if we're within the limit
-	mu := limiter.getLock()
 	mu.Lock()
 	count, oldestLocalEvent := limiter.countUnsynced(now())
 	totalCount += count
@@ -250,10 +272,22 @@ func (h Handler) distributedRateLimiting(w http.ResponseWriter, r *http.Request,
 		mu.Unlock()
 		return nil
 	}
+	wait := oldestEvent.Add(window).Sub(now())
+	newlyBanned := false
+	if banDuration > 0 {
+		limiter.setBanUntilUnsynced(now().Add(banDuration))
+		limiter.resetUnsynced()
+		wait = banDuration
+		newlyBanned = true
+	}
 	mu.Unlock()
 
+	if newlyBanned {
+		h.onBanActivated(r, zoneName, rlKey, banDuration)
+	}
+
 	// otherwise, it appears limit has been exceeded
-	return h.rateLimitExceeded(w, r, repl, zoneName, rlKey, oldestEvent.Add(window).Sub(now()))
+	return h.rateLimitExceeded(w, r, repl, zoneName, rlKey, wait)
 }
 
 type rlStateValue struct {

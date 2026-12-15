@@ -16,6 +16,8 @@ type rateLimitMetrics struct {
 	requestsTotal *prometheus.CounterVec
 	processTime   *prometheus.HistogramVec
 	keysTotal     *prometheus.GaugeVec
+	bansTotal     *prometheus.CounterVec
+	activeBans    *prometheus.GaugeVec
 	config        *prometheus.CounterVec
 }
 
@@ -89,6 +91,28 @@ func newMetrics() *rateLimitMetrics {
 			[]string{"zone"},
 		),
 
+		// rate_limit_bans_total - Total number of bans/lockouts activated
+		bansTotal: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Namespace: ns,
+				Subsystem: sub,
+				Name:      "bans_total",
+				Help:      "Total number of bans/lockouts activated per zone.",
+			},
+			[]string{"zone", "key"},
+		),
+
+		// rate_limit_active_bans - Current number of actively banned keys per zone
+		activeBans: prometheus.NewGaugeVec(
+			prometheus.GaugeOpts{
+				Namespace: ns,
+				Subsystem: sub,
+				Name:      "active_bans",
+				Help:      "Current number of actively banned keys in each RL zone.",
+			},
+			[]string{"zone"},
+		),
+
 		// rate_limit_config - Shows configuration of the rate limiter module
 		config: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
@@ -121,6 +145,8 @@ func registerMetrics(reg prometheus.Registerer) error {
 		gm.requestsTotal,
 		gm.processTime,
 		gm.keysTotal,
+		gm.bansTotal,
+		gm.activeBans,
 		gm.config,
 	} {
 		var already prometheus.AlreadyRegisteredError
@@ -231,6 +257,19 @@ func (mc *metricsCollector) updateKeysCount(zone string, count int) {
 	}
 
 	gm.keysTotal.WithLabelValues(zone).Set(float64(count))
+}
+
+// recordBan records a newly activated ban/lockout for a zone (and per-key when opted in).
+func (mc *metricsCollector) recordBan(zone, key string) {
+	gm := getGlobalMetrics()
+	if !mc.enabled || gm == nil {
+		return
+	}
+
+	gm.bansTotal.WithLabelValues(zone, "").Inc()
+	if mc.includeKey() {
+		gm.bansTotal.WithLabelValues(zone, key).Inc()
+	}
 }
 
 // recordConfig records the configuration of a rate limit zone (called once during provision)

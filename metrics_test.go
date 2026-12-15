@@ -154,3 +154,89 @@ func TestMetricsReRegisterOnReload(t *testing.T) {
 		t.Errorf("expected per-key declined counter = 2 after reload, got %v", v)
 	}
 }
+
+func TestMetricsCardinalitySafeByDefault(t *testing.T) {
+	resetGlobalMetrics()
+
+	reg := prometheus.NewPedanticRegistry()
+	if err := registerMetrics(reg); err != nil {
+		t.Fatalf("registerMetrics: %v", err)
+	}
+
+	// Default (include_key omitted / false): only zone-level aggregates are recorded.
+	mc := newMetricsCollector(true, nil)
+	mc.recordRequestPerKey("zone_safe", "198.51.100.1")
+	mc.recordRequestPerKey("zone_safe", "198.51.100.2")
+	mc.recordDeclinedRequest("zone_safe", "198.51.100.1")
+	mc.recordBan("zone_safe", "198.51.100.1")
+
+	for _, metricName := range []string{
+		"caddy_rate_limit_requests_total",
+		"caddy_rate_limit_declined_requests_total",
+		"caddy_rate_limit_bans_total",
+	} {
+		count, err := testutil.GatherAndCount(reg, metricName)
+		if err != nil {
+			t.Fatalf("gathering %s: %v", metricName, err)
+		}
+		if count != 1 {
+			t.Fatalf("%s: expected 1 zone-level series with include_key disabled, got %d", metricName, count)
+		}
+	}
+
+	// Opt-in include_key: emits both zone-level and per-key series.
+	mcOptIn := newMetricsCollector(true, &RateLimitApp{Metrics: MetricsConfig{IncludeKey: true}})
+	mcOptIn.recordBan("zone_safe", "198.51.100.1")
+	count, err := testutil.GatherAndCount(reg, "caddy_rate_limit_bans_total")
+	if err != nil {
+		t.Fatalf("gathering bans_total: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 bans_total series (aggregate + per-key) when include_key is true, got %d", count)
+	}
+}
+
+func TestMetricsSkippedWhenGlobalMetricsDisabled(t *testing.T) {
+	resetGlobalMetrics()
+	initTime()
+
+	config := `{
+	"admin": {"listen": "localhost:2999"},
+	"apps": {
+		"http": {
+			"servers": {
+				"demo": {
+					"listen": [":8080"],
+					"routes": [{
+						"handle": [
+							{
+								"handler": "rate_limit",
+								"rate_limits": [
+									{
+										"zone_name": "no_metrics_zone",
+										"key": "static",
+										"window": "10s",
+										"max_events": 2
+									}
+								]
+							},
+							{
+								"handler": "static_response",
+								"status_code": 200
+							}
+						]
+					}]
+				}
+			}
+		}
+	}
+}`
+
+	tester := caddytest.NewTester(t)
+	tester.InitServer(config, "json")
+	tester.AssertGetResponse("http://localhost:8080", 200, "")
+
+	if gm := getGlobalMetrics(); gm != nil {
+		t.Fatal("expected globalMetrics to remain nil when global Caddy HTTP metrics are disabled")
+	}
+}

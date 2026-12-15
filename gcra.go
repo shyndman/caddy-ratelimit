@@ -35,6 +35,7 @@ type gcraRateLimiter struct {
 	window    time.Duration
 	maxEvents int
 	tat       time.Time // theoretical arrival time
+	banState
 }
 
 // newGCRARateLimiter creates a new GCRA rate limiter allowing maxEvents
@@ -67,7 +68,10 @@ func (g *gcraRateLimiter) emissionInterval() time.Duration {
 func (g *gcraRateLimiter) When() time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	return g.whenUnsynced(now())
+}
 
+func (g *gcraRateLimiter) whenUnsynced(t time.Time) time.Duration {
 	if g.maxEvents == 0 {
 		return g.window // no events allowed
 	}
@@ -75,7 +79,6 @@ func (g *gcraRateLimiter) When() time.Duration {
 		return 0 // all events allowed
 	}
 
-	t := now()
 	interval := g.emissionInterval()
 
 	// If TAT is zero (first request), or TAT is in the past, set it to now
@@ -98,6 +101,48 @@ func (g *gcraRateLimiter) When() time.Duration {
 	// Allow the event and advance TAT by one emission interval
 	g.tat = newTAT.Add(interval)
 	return 0
+}
+
+func (g *gcraRateLimiter) checkUnsynced(t time.Time) time.Duration {
+	if g.maxEvents == 0 {
+		return g.window
+	}
+	if g.window == 0 {
+		return 0
+	}
+
+	interval := g.emissionInterval()
+	newTAT := g.tat
+	if newTAT.Before(t) {
+		newTAT = t
+	}
+
+	burstOffset := time.Duration(g.maxEvents-1) * interval
+	allowAt := newTAT.Add(-burstOffset)
+	if t.Before(allowAt) {
+		return allowAt.Sub(t)
+	}
+	return 0
+}
+
+func (g *gcraRateLimiter) recordUnsynced(t time.Time) bool {
+	if g.maxEvents == 0 {
+		return true
+	}
+	if g.window == 0 {
+		return false
+	}
+
+	interval := g.emissionInterval()
+	if g.tat.Before(t) {
+		g.tat = t
+	}
+	g.tat = g.tat.Add(interval)
+	return g.checkUnsynced(t) > 0
+}
+
+func (g *gcraRateLimiter) resetUnsynced() {
+	g.tat = time.Time{}
 }
 
 // MaxEvents returns the maximum number of events allowed in the window.
