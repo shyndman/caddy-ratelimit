@@ -15,7 +15,7 @@ func TestMetrics(t *testing.T) {
 	prometheus.DefaultRegisterer = prometheus.NewRegistry()
 
 	// Reset global metrics
-	globalMetrics = nil
+	resetGlobalMetrics()
 
 	window := 10
 	maxEvents := 2
@@ -66,12 +66,13 @@ func TestMetrics(t *testing.T) {
 	tester.InitServer(config, "json")
 
 	// Ensure metrics are initialized
-	if globalMetrics == nil {
+	gm := getGlobalMetrics()
+	if gm == nil {
 		t.Fatal("Expected globalMetrics to be initialized")
 	}
 
 	// Test that configuration metrics are recorded
-	configMetric := testutil.ToFloat64(globalMetrics.config.WithLabelValues("test_zone", strconv.Itoa(maxEvents), fmt.Sprintf("%ds", window), "0", "0"))
+	configMetric := testutil.ToFloat64(gm.config.WithLabelValues("test_zone", strconv.Itoa(maxEvents), fmt.Sprintf("%ds", window), "0", "0"))
 	if configMetric == 0 {
 		t.Error("Expected configuration metric to be recorded")
 	}
@@ -82,8 +83,8 @@ func TestMetrics(t *testing.T) {
 	}
 
 	// Check request metrics - verify both zone-level and per-key metrics
-	zoneLevelRequestsMetric := testutil.ToFloat64(globalMetrics.requestsTotal.WithLabelValues("test_zone", ""))
-	perKeyRequestsMetric := testutil.ToFloat64(globalMetrics.requestsTotal.WithLabelValues("test_zone", "static"))
+	zoneLevelRequestsMetric := testutil.ToFloat64(gm.requestsTotal.WithLabelValues("test_zone", ""))
+	perKeyRequestsMetric := testutil.ToFloat64(gm.requestsTotal.WithLabelValues("test_zone", "static"))
 
 	if zoneLevelRequestsMetric < float64(maxEvents) {
 		t.Errorf("Expected at least %d zone-level requests metric, got %f", maxEvents, zoneLevelRequestsMetric)
@@ -96,8 +97,8 @@ func TestMetrics(t *testing.T) {
 	tester.AssertGetResponse("http://localhost:8080", 429, "")
 
 	// Check declined requests metrics - verify both zone-level and per-key metrics
-	zoneLevelDeclinedMetric := testutil.ToFloat64(globalMetrics.declinedTotal.WithLabelValues("test_zone", ""))
-	perKeyDeclinedMetric := testutil.ToFloat64(globalMetrics.declinedTotal.WithLabelValues("test_zone", "static"))
+	zoneLevelDeclinedMetric := testutil.ToFloat64(gm.declinedTotal.WithLabelValues("test_zone", ""))
+	perKeyDeclinedMetric := testutil.ToFloat64(gm.declinedTotal.WithLabelValues("test_zone", "static"))
 
 	if zoneLevelDeclinedMetric == 0 {
 		t.Error("Expected zone-level declined requests metric to be recorded")
@@ -107,8 +108,8 @@ func TestMetrics(t *testing.T) {
 	}
 
 	// Check process time histograms - verify both zone-level and per-key metrics
-	zoneLevelProcessTimeHistogram := globalMetrics.processTime.WithLabelValues("test_zone", "")
-	perKeyProcessTimeHistogram := globalMetrics.processTime.WithLabelValues("test_zone", "static")
+	zoneLevelProcessTimeHistogram := gm.processTime.WithLabelValues("test_zone", "")
+	perKeyProcessTimeHistogram := gm.processTime.WithLabelValues("test_zone", "static")
 
 	if zoneLevelProcessTimeHistogram == nil {
 		t.Error("Expected zone-level process time histogram to be created")
@@ -122,7 +123,7 @@ func TestMetrics(t *testing.T) {
 // collectors are still reported by /metrics, and keep their values rather than
 // resetting (#100).
 func TestMetricsReRegisterOnReload(t *testing.T) {
-	globalMetrics = nil
+	resetGlobalMetrics()
 
 	reg1 := prometheus.NewPedanticRegistry()
 	if err := registerMetrics(reg1); err != nil {
@@ -149,7 +150,7 @@ func TestMetricsReRegisterOnReload(t *testing.T) {
 	}
 
 	// ...and the value carries across the reload instead of resetting.
-	if v := testutil.ToFloat64(globalMetrics.declinedTotal.WithLabelValues("zoneA", "k1")); v != 2 {
+	if v := testutil.ToFloat64(getGlobalMetrics().declinedTotal.WithLabelValues("zoneA", "k1")); v != 2 {
 		t.Errorf("expected per-key declined counter = 2 after reload, got %v", v)
 	}
 }

@@ -3,6 +3,8 @@ package caddyrl
 import (
 	"errors"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -22,7 +24,20 @@ type rateLimitMetrics struct {
 // Caddy provisions a fresh metrics registry on each reload and points /metrics
 // at it, so registerMetrics re-registers the existing collectors with the new
 // registry to keep them reported (and their values intact) across reloads.
-var globalMetrics *rateLimitMetrics
+var (
+	globalMetricsMu sync.Mutex
+	globalMetrics   atomic.Pointer[rateLimitMetrics]
+)
+
+func getGlobalMetrics() *rateLimitMetrics {
+	return globalMetrics.Load()
+}
+
+func resetGlobalMetrics() {
+	globalMetricsMu.Lock()
+	globalMetrics.Store(nil)
+	globalMetricsMu.Unlock()
+}
 
 // newMetrics builds the rate limit collectors (without registering them).
 func newMetrics() *rateLimitMetrics {
@@ -93,16 +108,20 @@ func newMetrics() *rateLimitMetrics {
 // AlreadyRegisteredError means another rate_limit handler already registered them
 // with this registry, which is expected and fine.
 func registerMetrics(reg prometheus.Registerer) error {
-	if globalMetrics == nil {
-		globalMetrics = newMetrics()
+	globalMetricsMu.Lock()
+	gm := globalMetrics.Load()
+	if gm == nil {
+		gm = newMetrics()
+		globalMetrics.Store(gm)
 	}
+	globalMetricsMu.Unlock()
 
 	for _, c := range []prometheus.Collector{
-		globalMetrics.declinedTotal,
-		globalMetrics.requestsTotal,
-		globalMetrics.processTime,
-		globalMetrics.keysTotal,
-		globalMetrics.config,
+		gm.declinedTotal,
+		gm.requestsTotal,
+		gm.processTime,
+		gm.keysTotal,
+		gm.config,
 	} {
 		var already prometheus.AlreadyRegisteredError
 		if err := reg.Register(c); err != nil && !errors.As(err, &already) {
@@ -134,7 +153,8 @@ func (mc *metricsCollector) includeKey() bool {
 
 // recordRequest records a request that passed through the rate limit module
 func (mc *metricsCollector) recordRequest(hasZone bool) {
-	if !mc.enabled || globalMetrics == nil {
+	gm := getGlobalMetrics()
+	if !mc.enabled || gm == nil {
 		return
 	}
 
@@ -143,38 +163,41 @@ func (mc *metricsCollector) recordRequest(hasZone bool) {
 		hasZoneStr = "true"
 	}
 	// Record zone-level aggregate metric (key is empty for zone-level aggregation)
-	globalMetrics.requestsTotal.WithLabelValues(hasZoneStr, "").Inc()
+	gm.requestsTotal.WithLabelValues(hasZoneStr, "").Inc()
 }
 
 // recordRequestPerKey records a request for a specific zone and key
 func (mc *metricsCollector) recordRequestPerKey(zone, key string) {
-	if !mc.enabled || globalMetrics == nil {
+	gm := getGlobalMetrics()
+	if !mc.enabled || gm == nil {
 		return
 	}
 
 	// Record both zone-level aggregate and per-key detailed metrics
-	globalMetrics.requestsTotal.WithLabelValues(zone, "").Inc() // Zone-level aggregate
+	gm.requestsTotal.WithLabelValues(zone, "").Inc() // Zone-level aggregate
 	if mc.includeKey() {
-		globalMetrics.requestsTotal.WithLabelValues(zone, key).Inc() // Per-key detailed
+		gm.requestsTotal.WithLabelValues(zone, key).Inc() // Per-key detailed
 	}
 }
 
 // recordDeclinedRequest records a request that was declined due to rate limiting
 func (mc *metricsCollector) recordDeclinedRequest(zone, key string) {
-	if !mc.enabled || globalMetrics == nil {
+	gm := getGlobalMetrics()
+	if !mc.enabled || gm == nil {
 		return
 	}
 
 	// Record both zone-level aggregate and per-key detailed metrics
-	globalMetrics.declinedTotal.WithLabelValues(zone, "").Inc() // Zone-level aggregate
+	gm.declinedTotal.WithLabelValues(zone, "").Inc() // Zone-level aggregate
 	if mc.includeKey() {
-		globalMetrics.declinedTotal.WithLabelValues(zone, key).Inc() // Per-key detailed
+		gm.declinedTotal.WithLabelValues(zone, key).Inc() // Per-key detailed
 	}
 }
 
 // recordProcessTime records the time taken to process rate limiting
 func (mc *metricsCollector) recordProcessTime(duration time.Duration, hasZone bool) {
-	if !mc.enabled || globalMetrics == nil {
+	gm := getGlobalMetrics()
+	if !mc.enabled || gm == nil {
 		return
 	}
 
@@ -183,38 +206,41 @@ func (mc *metricsCollector) recordProcessTime(duration time.Duration, hasZone bo
 		hasZoneStr = "true"
 	}
 	// Record zone-level aggregate metric (key is empty for zone-level aggregation)
-	globalMetrics.processTime.WithLabelValues(hasZoneStr, "").Observe(duration.Seconds())
+	gm.processTime.WithLabelValues(hasZoneStr, "").Observe(duration.Seconds())
 }
 
 // recordProcessTimePerKey records the time taken to process rate limiting for a specific zone and key
 func (mc *metricsCollector) recordProcessTimePerKey(duration time.Duration, zone, key string) {
-	if !mc.enabled || globalMetrics == nil {
+	gm := getGlobalMetrics()
+	if !mc.enabled || gm == nil {
 		return
 	}
 
 	// Record both zone-level aggregate and per-key detailed metrics
-	globalMetrics.processTime.WithLabelValues(zone, "").Observe(duration.Seconds()) // Zone-level aggregate
+	gm.processTime.WithLabelValues(zone, "").Observe(duration.Seconds()) // Zone-level aggregate
 	if mc.includeKey() {
-		globalMetrics.processTime.WithLabelValues(zone, key).Observe(duration.Seconds()) // Per-key detailed
+		gm.processTime.WithLabelValues(zone, key).Observe(duration.Seconds()) // Per-key detailed
 	}
 }
 
 // updateKeysCount updates the count of keys for a specific zone
 func (mc *metricsCollector) updateKeysCount(zone string, count int) {
-	if !mc.enabled || globalMetrics == nil {
+	gm := getGlobalMetrics()
+	if !mc.enabled || gm == nil {
 		return
 	}
 
-	globalMetrics.keysTotal.WithLabelValues(zone).Set(float64(count))
+	gm.keysTotal.WithLabelValues(zone).Set(float64(count))
 }
 
 // recordConfig records the configuration of a rate limit zone (called once during provision)
 func (mc *metricsCollector) recordConfig(zone string, maxEvents int, window time.Duration, ipv4Prefix, ipv6Prefix int) {
-	if !mc.enabled || globalMetrics == nil {
+	gm := getGlobalMetrics()
+	if !mc.enabled || gm == nil {
 		return
 	}
 
-	globalMetrics.config.WithLabelValues(zone,
+	gm.config.WithLabelValues(zone,
 		strconv.Itoa(maxEvents),
 		window.String(),
 		strconv.Itoa(ipv4Prefix),

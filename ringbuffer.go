@@ -232,6 +232,3 @@ func (r *ringBufferRateLimiter) getLock() *sync.Mutex {
 
 // Interface guard
 var _ rateLimiter = (*ringBufferRateLimiter)(nil)
-
-// Current time function, to be substituted by tests
-var now = time.Now

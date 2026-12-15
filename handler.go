@@ -17,7 +17,7 @@ package caddyrl
 import (
 	"encoding/json"
 	"fmt"
-	weakrand "math/rand"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"strconv"
@@ -74,7 +74,6 @@ type Handler struct {
 
 	rateLimits []*RateLimit
 	storage    certmagic.Storage
-	random     *weakrand.Rand
 	logger     *zap.Logger
 	ctx        caddy.Context
 	events     *caddyevents.App
@@ -98,11 +97,23 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	h.ctx = ctx
 	h.logger = ctx.Logger(h)
 
-	appCtx, _ := ctx.App(moduleName)
-	app := appCtx.(*RateLimitApp)
+	appCtx, err := ctx.App(moduleName)
+	if err != nil {
+		return fmt.Errorf("getting %s app: %v", moduleName, err)
+	}
+	app, ok := appCtx.(*RateLimitApp)
+	if !ok {
+		return fmt.Errorf("unexpected %s app type %T", moduleName, appCtx)
+	}
 
-	httpAppCtx, _ := ctx.App("http")
-	httpApp := httpAppCtx.(*caddyhttp.App)
+	httpAppCtx, err := ctx.App("http")
+	if err != nil {
+		return fmt.Errorf("getting http app: %v", err)
+	}
+	httpApp, ok := httpAppCtx.(*caddyhttp.App)
+	if !ok {
+		return fmt.Errorf("unexpected http app type %T", httpAppCtx)
+	}
 	enableMetrics := httpApp.Metrics != nil
 	h.metrics = newMetricsCollector(enableMetrics, app)
 
@@ -189,8 +200,6 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 
 	if h.Jitter < 0 {
 		return fmt.Errorf("jitter must be at least zero")
-	} else if h.Jitter > 0 {
-		h.random = weakrand.New(weakrand.NewSource(now().UnixNano()))
 	}
 
 	// Use a single global sweep goroutine shared across all handler instances,
@@ -324,7 +333,7 @@ func applyNetworkPrefix(key string, ipv4Prefix, ipv6Prefix int) string {
 
 func (h *Handler) rateLimitExceeded(w http.ResponseWriter, r *http.Request, repl *caddy.Replacer, zoneName string, key string, wait time.Duration) error {
 	// add jitter, if configured
-	if h.random != nil {
+	if h.Jitter > 0 {
 		jitter := h.randomFloatInRange(0, float64(wait)*h.Jitter)
 		wait += time.Duration(jitter)
 	}
@@ -368,10 +377,11 @@ func (h *Handler) rateLimitExceeded(w http.ResponseWriter, r *http.Request, repl
 
 // Cleanup cleans up the handler.
 func (h *Handler) Cleanup() error {
-	// remove unused rate limit zones
-	for name := range h.RateLimits {
-		rateLimits.Delete(name)
+	// remove only zones that were provisioned by this handler so LoadOrStore/Delete stay balanced
+	for _, rl := range h.rateLimits {
+		rateLimits.Delete(rl.ZoneName)
 	}
+	h.rateLimits = nil
 	// release this handler's reference on the shared sweeper; the gate keeps
 	// Provision/Cleanup balanced (negative UsagePool refcounts panic)
 	if h.sweeperRef {
@@ -382,10 +392,10 @@ func (h *Handler) Cleanup() error {
 }
 
 func (h Handler) randomFloatInRange(min, max float64) float64 {
-	if h.random == nil {
+	if h.Jitter <= 0 {
 		return 0
 	}
-	return min + h.random.Float64()*(max-min)
+	return min + rand.Float64()*(max-min)
 }
 
 const sweeperPoolKey = "sweeper"

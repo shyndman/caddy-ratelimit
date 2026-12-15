@@ -16,8 +16,26 @@ package caddyrl
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// nowFn holds the current time function atomically so tests can substitute
+// the clock without racing against background sweeper goroutines.
+var nowFn atomic.Pointer[func() time.Time]
+
+func init() {
+	fn := time.Now
+	nowFn.Store(&fn)
+}
+
+func now() time.Time {
+	return (*nowFn.Load())()
+}
+
+func setNowFunc(fn func() time.Time) {
+	nowFn.Store(&fn)
+}
 
 // rateLimiter is the interface that all rate limiting algorithm
 // implementations must satisfy.
