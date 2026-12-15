@@ -182,10 +182,9 @@ func recordLimiterEvent(rl rateLimiter, banDuration time.Duration) (newlyBanned,
 	defer mu.Unlock()
 
 	t := now()
-	if wait, exp := rl.remainingBanUnsynced(t); wait > 0 {
+	var wait time.Duration
+	if wait, expiredBan = rl.remainingBanUnsynced(t); wait > 0 {
 		return false, false
-	} else {
-		expiredBan = exp
 	}
 
 	if rl.recordUnsynced(t) && armAndResetUnsynced(rl, t, banDuration) {

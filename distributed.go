@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/gob"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"path"
@@ -56,6 +57,46 @@ type DistributedRateLimiting struct {
 
 	otherStates   []rlState
 	otherStatesMu sync.RWMutex
+}
+
+func (h *Handler) provisionDistributed(ctx caddy.Context) error {
+	// Only initialize storage when distributed rate limiting is configured.
+	if h.Distributed == nil {
+		return nil
+	}
+
+	if len(h.StorageRaw) > 0 {
+		val, err := ctx.LoadModule(h, "StorageRaw")
+		if err != nil {
+			return fmt.Errorf("loading storage module: %v", err)
+		}
+		stor, err := val.(caddy.StorageConverter).CertMagicStorage()
+		if err != nil {
+			return fmt.Errorf("creating storage value: %v", err)
+		}
+		h.storage = stor
+	} else {
+		h.storage = ctx.Storage()
+	}
+
+	if h.Distributed.ReadInterval == 0 {
+		h.Distributed.ReadInterval = caddy.Duration(5 * time.Second)
+	}
+	if h.Distributed.WriteInterval == 0 {
+		h.Distributed.WriteInterval = caddy.Duration(5 * time.Second)
+	}
+
+	iid, err := caddy.InstanceID()
+	if err != nil {
+		return err
+	}
+	h.Distributed.instanceID = iid.String()
+
+	if err := h.syncDistributedRead(ctx); err != nil {
+		h.logger.Error("gathering initial rate limiter states", zap.Error(err))
+	}
+	go h.syncDistributed(ctx)
+	return nil
 }
 
 func (h Handler) syncDistributed(ctx context.Context) {
