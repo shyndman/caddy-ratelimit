@@ -34,28 +34,18 @@ const maxInformationalStatus = 199
 // and connection-upgrade interfaces (http.Flusher, http.Hijacker, http.Pusher,
 // io.ReaderFrom, and http.ResponseController unwrapping).
 type statusCaptureWriter struct {
-	w           http.ResponseWriter
+	caddyhttp.ResponseWriterWrapper
 	statusCode  int
 	wroteHeader bool
 }
 
-func newStatusCaptureWriter(w http.ResponseWriter) *statusCaptureWriter {
-	return &statusCaptureWriter{w: w}
-}
-
-func (scw *statusCaptureWriter) Header() http.Header {
-	return scw.w.Header()
-}
-
 func (scw *statusCaptureWriter) WriteHeader(code int) {
-	if !scw.wroteHeader {
+	if !scw.wroteHeader && (code < minHTTPStatus || code > maxInformationalStatus || code == http.StatusSwitchingProtocols) {
 		// 1xx informational responses (except 101 Switching Protocols) are not final.
-		if code < minHTTPStatus || code > maxInformationalStatus || code == http.StatusSwitchingProtocols {
-			scw.statusCode = code
-			scw.wroteHeader = true
-		}
+		scw.statusCode = code
+		scw.wroteHeader = true
 	}
-	scw.w.WriteHeader(code)
+	scw.ResponseWriter.WriteHeader(code)
 }
 
 func (scw *statusCaptureWriter) Write(b []byte) (int, error) {
@@ -63,7 +53,7 @@ func (scw *statusCaptureWriter) Write(b []byte) (int, error) {
 		scw.statusCode = http.StatusOK
 		scw.wroteHeader = true
 	}
-	return scw.w.Write(b)
+	return scw.ResponseWriter.Write(b)
 }
 
 func (scw *statusCaptureWriter) ReadFrom(r io.Reader) (int64, error) {
@@ -71,38 +61,22 @@ func (scw *statusCaptureWriter) ReadFrom(r io.Reader) (int64, error) {
 		scw.statusCode = http.StatusOK
 		scw.wroteHeader = true
 	}
-	if rf, ok := scw.w.(io.ReaderFrom); ok {
-		return rf.ReadFrom(r)
-	}
-	return io.Copy(scw.w, r)
-}
-
-// Unwrap returns the underlying http.ResponseWriter for http.ResponseController.
-func (scw *statusCaptureWriter) Unwrap() http.ResponseWriter {
-	return scw.w
+	return scw.ResponseWriterWrapper.ReadFrom(r)
 }
 
 // Flush implements http.Flusher.
 func (scw *statusCaptureWriter) Flush() {
-	_ = http.NewResponseController(scw.w).Flush()
+	_ = http.NewResponseController(scw.ResponseWriter).Flush()
 }
 
 // FlushError supports http.ResponseController.Flush without masking errors.
 func (scw *statusCaptureWriter) FlushError() error {
-	return http.NewResponseController(scw.w).Flush()
+	return http.NewResponseController(scw.ResponseWriter).Flush()
 }
 
 // Hijack implements http.Hijacker for WebSocket and protocol upgrades.
 func (scw *statusCaptureWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return http.NewResponseController(scw.w).Hijack()
-}
-
-// Push implements http.Pusher.
-func (scw *statusCaptureWriter) Push(target string, opts *http.PushOptions) error {
-	if pusher, ok := scw.w.(http.Pusher); ok {
-		return pusher.Push(target, opts)
-	}
-	return http.ErrNotSupported
+	return http.NewResponseController(scw.ResponseWriter).Hijack()
 }
 
 // resolvedStatus returns the effective HTTP status code produced by the

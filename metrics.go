@@ -173,6 +173,14 @@ func newMetricsCollector(enabled bool, globalOpts *RateLimitApp) *metricsCollect
 	}
 }
 
+// global returns the registered metrics collectors if this collector is enabled.
+func (mc *metricsCollector) global() *rateLimitMetrics {
+	if mc == nil || !mc.enabled {
+		return nil
+	}
+	return globalMetrics.Load()
+}
+
 // includeKey reports whether per-key metrics should be recorded in addition to
 // the zone-level aggregates.
 func (mc *metricsCollector) includeKey() bool {
@@ -181,8 +189,8 @@ func (mc *metricsCollector) includeKey() bool {
 
 // recordRequest records a request that passed through the rate limit module
 func (mc *metricsCollector) recordRequest(hasZone bool) {
-	gm := getGlobalMetrics()
-	if !mc.enabled || gm == nil {
+	gm := mc.global()
+	if gm == nil {
 		return
 	}
 
@@ -196,8 +204,8 @@ func (mc *metricsCollector) recordRequest(hasZone bool) {
 
 // recordRequestPerKey records a request for a specific zone and key
 func (mc *metricsCollector) recordRequestPerKey(zone, key string) {
-	gm := getGlobalMetrics()
-	if !mc.enabled || gm == nil {
+	gm := mc.global()
+	if gm == nil {
 		return
 	}
 
@@ -210,8 +218,8 @@ func (mc *metricsCollector) recordRequestPerKey(zone, key string) {
 
 // recordDeclinedRequest records a request that was declined due to rate limiting
 func (mc *metricsCollector) recordDeclinedRequest(zone, key string) {
-	gm := getGlobalMetrics()
-	if !mc.enabled || gm == nil {
+	gm := mc.global()
+	if gm == nil {
 		return
 	}
 
@@ -224,8 +232,8 @@ func (mc *metricsCollector) recordDeclinedRequest(zone, key string) {
 
 // recordProcessTime records the time taken to process rate limiting
 func (mc *metricsCollector) recordProcessTime(duration time.Duration, hasZone bool) {
-	gm := getGlobalMetrics()
-	if !mc.enabled || gm == nil {
+	gm := mc.global()
+	if gm == nil {
 		return
 	}
 
@@ -239,8 +247,8 @@ func (mc *metricsCollector) recordProcessTime(duration time.Duration, hasZone bo
 
 // recordProcessTimePerKey records the time taken to process rate limiting for a specific zone and key
 func (mc *metricsCollector) recordProcessTimePerKey(duration time.Duration, zone, key string) {
-	gm := getGlobalMetrics()
-	if !mc.enabled || gm == nil {
+	gm := mc.global()
+	if gm == nil {
 		return
 	}
 
@@ -253,8 +261,8 @@ func (mc *metricsCollector) recordProcessTimePerKey(duration time.Duration, zone
 
 // updateKeysCount updates the count of keys for a specific zone
 func (mc *metricsCollector) updateKeysCount(zone string, count int) {
-	gm := getGlobalMetrics()
-	if !mc.enabled || gm == nil {
+	gm := mc.global()
+	if gm == nil {
 		return
 	}
 
@@ -264,8 +272,8 @@ func (mc *metricsCollector) updateKeysCount(zone string, count int) {
 // recordBan records a newly activated ban/lockout for a zone (and per-key when opted in)
 // and immediately increments the active_bans gauge.
 func (mc *metricsCollector) recordBan(zone, key string) {
-	gm := getGlobalMetrics()
-	if !mc.enabled || gm == nil {
+	gm := mc.global()
+	if gm == nil {
 		return
 	}
 
@@ -279,8 +287,8 @@ func (mc *metricsCollector) recordBan(zone, key string) {
 // recordBanExpired decrements active_bans when an active ban is observed to
 // have expired on a request (the background sweeper also reconciles exact counts).
 func (mc *metricsCollector) recordBanExpired(zone string) {
-	gm := getGlobalMetrics()
-	if !mc.enabled || gm == nil {
+	gm := mc.global()
+	if gm == nil {
 		return
 	}
 
@@ -289,8 +297,8 @@ func (mc *metricsCollector) recordBanExpired(zone string) {
 
 // recordConfig records the configuration of a rate limit zone (called once during provision)
 func (mc *metricsCollector) recordConfig(zone string, maxEvents int, window time.Duration, ipv4Prefix, ipv6Prefix int) {
-	gm := getGlobalMetrics()
-	if !mc.enabled || gm == nil {
+	gm := mc.global()
+	if gm == nil {
 		return
 	}
 

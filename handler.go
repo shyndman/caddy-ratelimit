@@ -161,7 +161,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 		key := applyNetworkPrefix(repl.ReplaceAll(rl.Key, ""), rl.IPv4Prefix, rl.IPv6Prefix)
 		lastKey = key
 
-		if rl.isPostHandler() {
+		if len(rl.statusMatcher) > 0 {
 			if err := h.checkPostZoneUpFront(w, r, repl, rl, key, startTime); err != nil {
 				return err
 			}
@@ -183,7 +183,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhtt
 		return next.ServeHTTP(w, r)
 	}
 
-	scw := newStatusCaptureWriter(w)
+	scw := &statusCaptureWriter{ResponseWriterWrapper: caddyhttp.ResponseWriterWrapper{ResponseWriter: w}}
 	err := next.ServeHTTP(scw, r)
 	h.recordPostZones(r, postZones, scw.resolvedStatus(err))
 	return err
@@ -216,22 +216,13 @@ func (h *Handler) provisionMetrics(ctx caddy.Context) error {
 	if err != nil {
 		return fmt.Errorf("getting %s app: %v", moduleName, err)
 	}
-	app, ok := appCtx.(*RateLimitApp)
-	if !ok {
-		return fmt.Errorf("unexpected %s app type %T", moduleName, appCtx)
-	}
-
 	httpAppCtx, err := ctx.App("http")
 	if err != nil {
 		return fmt.Errorf("getting http app: %v", err)
 	}
-	httpApp, ok := httpAppCtx.(*caddyhttp.App)
-	if !ok {
-		return fmt.Errorf("unexpected http app type %T", httpAppCtx)
-	}
 
-	enableMetrics := !h.DisableMetrics && httpApp.Metrics != nil
-	h.metrics = newMetricsCollector(enableMetrics, app)
+	enableMetrics := !h.DisableMetrics && httpAppCtx.(*caddyhttp.App).Metrics != nil
+	h.metrics = newMetricsCollector(enableMetrics, appCtx.(*RateLimitApp))
 	if !h.metrics.enabled {
 		return nil
 	}
@@ -268,25 +259,19 @@ func (h *Handler) startSweeper() error {
 }
 
 func (h Handler) checkPostZoneUpFront(w http.ResponseWriter, r *http.Request, repl *caddy.Replacer, rl *RateLimit, key string, startTime time.Time) error {
-	if rl.MaxEvents == 0 {
-		h.recordDeclinedMetrics(startTime, rl.ZoneName, key)
-		return h.rateLimitExceeded(w, r, repl, rl.ZoneName, key, time.Duration(rl.Window))
-	}
-
-	if h.Distributed != nil {
-		if dur := h.distributedCheckOnly(rl, key); dur > 0 {
-			h.recordDeclinedMetrics(startTime, rl.ZoneName, key)
-			return h.rateLimitExceeded(w, r, repl, rl.ZoneName, key, dur)
+	var dur time.Duration
+	var expiredBan bool
+	switch {
+	case rl.MaxEvents == 0:
+		dur = time.Duration(rl.Window)
+	case h.Distributed != nil:
+		dur, expiredBan = h.distributedCheckOnly(rl, key)
+	default:
+		if limiter, ok := rl.limitersMap.get(key); ok {
+			dur, expiredBan = checkLimiter(limiter)
 		}
-		return nil
 	}
-
-	limiter, ok := rl.limitersMap.get(key)
-	if !ok {
-		return nil
-	}
-	dur, expiredBan := checkLimiter(limiter)
-	if expiredBan && h.metrics != nil {
+	if expiredBan {
 		h.metrics.recordBanExpired(rl.ZoneName)
 	}
 	if dur > 0 {
@@ -299,34 +284,26 @@ func (h Handler) checkPostZoneUpFront(w http.ResponseWriter, r *http.Request, re
 func (h Handler) enforcePreZone(w http.ResponseWriter, r *http.Request, repl *caddy.Replacer, rl *RateLimit, key string, startTime time.Time) error {
 	limiter := rl.limitersMap.getOrInsert(key, rl.MaxEvents, time.Duration(rl.Window))
 
+	var dur time.Duration
+	var newlyBanned, expiredBan bool
 	if h.Distributed == nil {
-		dur, newlyBanned, expiredBan := allowOrBan(limiter, time.Duration(rl.BanDuration))
-		if expiredBan && h.metrics != nil {
-			h.metrics.recordBanExpired(rl.ZoneName)
-		}
-		if dur > 0 {
-			if newlyBanned {
-				h.onBanActivated(r, rl.ZoneName, key, time.Duration(rl.BanDuration))
-			}
-			h.recordDeclinedMetrics(startTime, rl.ZoneName, key)
-			return h.rateLimitExceeded(w, r, repl, rl.ZoneName, key, dur)
-		}
+		dur, newlyBanned, expiredBan = allowOrBan(limiter, time.Duration(rl.BanDuration))
 	} else {
-		if err := h.distributedRateLimiting(w, r, repl, limiter, key, rl.ZoneName, time.Duration(rl.BanDuration)); err != nil {
-			if h.metrics != nil {
-				if caddyErr, ok := err.(caddyhttp.HandlerError); ok && caddyErr.StatusCode == http.StatusTooManyRequests {
-					h.metrics.recordDeclinedRequest(rl.ZoneName, key)
-				}
-				h.metrics.recordRequestPerKey(rl.ZoneName, key)
-				h.metrics.recordProcessTimePerKey(time.Since(startTime), rl.ZoneName, key)
-			}
-			return err
-		}
+		dur, newlyBanned, expiredBan = h.distributedAllowOrBan(limiter, key, rl.ZoneName, time.Duration(rl.BanDuration))
 	}
 
-	if h.metrics != nil {
-		h.metrics.updateKeysCount(rl.ZoneName, rl.limitersMap.len())
+	if expiredBan {
+		h.metrics.recordBanExpired(rl.ZoneName)
 	}
+	if dur > 0 {
+		if newlyBanned {
+			h.onBanActivated(r, rl.ZoneName, key, time.Duration(rl.BanDuration))
+		}
+		h.recordDeclinedMetrics(startTime, rl.ZoneName, key)
+		return h.rateLimitExceeded(w, r, repl, rl.ZoneName, key, dur)
+	}
+
+	h.metrics.updateKeysCount(rl.ZoneName, rl.limitersMap.len())
 	return nil
 }
 
@@ -337,22 +314,17 @@ func (h Handler) recordPostZones(r *http.Request, postZones []matchedPostZone, s
 		}
 		limiter := pz.rl.limitersMap.getOrInsert(pz.key, pz.rl.MaxEvents, time.Duration(pz.rl.Window))
 		newlyBanned, expiredBan := recordLimiterEvent(limiter, time.Duration(pz.rl.BanDuration))
-		if expiredBan && h.metrics != nil {
+		if expiredBan {
 			h.metrics.recordBanExpired(pz.rl.ZoneName)
 		}
 		if newlyBanned {
 			h.onBanActivated(r, pz.rl.ZoneName, pz.key, time.Duration(pz.rl.BanDuration))
 		}
-		if h.metrics != nil {
-			h.metrics.updateKeysCount(pz.rl.ZoneName, pz.rl.limitersMap.len())
-		}
+		h.metrics.updateKeysCount(pz.rl.ZoneName, pz.rl.limitersMap.len())
 	}
 }
 
 func (h Handler) recordAllowedMetrics(startTime time.Time, matchedZone bool, zoneName, key string) {
-	if h.metrics == nil {
-		return
-	}
 	if matchedZone {
 		h.metrics.recordRequestPerKey(zoneName, key)
 		h.metrics.recordProcessTimePerKey(time.Since(startTime), zoneName, key)
@@ -363,9 +335,6 @@ func (h Handler) recordAllowedMetrics(startTime time.Time, matchedZone bool, zon
 }
 
 func (h Handler) recordDeclinedMetrics(startTime time.Time, zoneName, key string) {
-	if h.metrics == nil {
-		return
-	}
 	h.metrics.recordDeclinedRequest(zoneName, key)
 	h.metrics.recordRequestPerKey(zoneName, key)
 	h.metrics.recordProcessTimePerKey(time.Since(startTime), zoneName, key)
@@ -373,7 +342,7 @@ func (h Handler) recordDeclinedMetrics(startTime time.Time, zoneName, key string
 
 func (h *Handler) rateLimitExceeded(w http.ResponseWriter, r *http.Request, repl *caddy.Replacer, zoneName, key string, wait time.Duration) error {
 	if h.Jitter > 0 {
-		wait += time.Duration(h.randomFloatInRange(0, float64(wait)*h.Jitter))
+		wait += time.Duration(rand.Float64() * float64(wait) * h.Jitter)
 	}
 
 	// Add 0.5 to ceil() instead of round() which FormatFloat() does automatically.
@@ -395,9 +364,7 @@ func (h *Handler) rateLimitExceeded(w http.ResponseWriter, r *http.Request, repl
 }
 
 func (h Handler) onBanActivated(r *http.Request, zoneName, key string, banDuration time.Duration) {
-	if h.metrics != nil {
-		h.metrics.recordBan(zoneName, key)
-	}
+	h.metrics.recordBan(zoneName, key)
 
 	remoteIP := remoteIPFromRequest(r)
 	h.logZoneEvent("rate limit ban activated", zoneName, key, remoteIP, zap.Duration("ban_duration", banDuration))
@@ -432,13 +399,6 @@ func remoteIPFromRequest(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return remoteIP
-}
-
-func (h Handler) randomFloatInRange(min, max float64) float64 {
-	if h.Jitter <= 0 {
-		return 0
-	}
-	return min + rand.Float64()*(max-min)
 }
 
 // applyNetworkPrefix masks an IP address key to a network prefix if the

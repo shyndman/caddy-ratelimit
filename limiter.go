@@ -46,16 +46,9 @@ type rateLimiter interface {
 	// or the duration to wait before the next allowable event.
 	When() time.Duration
 
-	// whenUnsynced checks and reserves an event at time t without acquiring the lock.
-	whenUnsynced(t time.Time) time.Duration
-
 	// checkUnsynced checks whether an event at time t would be allowed without
 	// making a reservation and without acquiring the lock.
 	checkUnsynced(t time.Time) time.Duration
-
-	// recordUnsynced records an event at time t unconditionally without acquiring
-	// the lock, and returns true if the limiter has reached or exceeded its limit.
-	recordUnsynced(t time.Time) bool
 
 	// resetUnsynced clears all recorded events without acquiring the lock.
 	resetUnsynced()
@@ -89,9 +82,9 @@ type rateLimiter interface {
 	// caller already holds the mutex (used by distributed rate limiting).
 	countUnsynced(ref time.Time) (int, time.Time)
 
-	// reserveUnsynced makes a reservation without acquiring the lock.
+	// reserveUnsynced makes a reservation at time t without acquiring the lock.
 	// The caller must already hold the lock via getLock().
-	reserveUnsynced()
+	reserveUnsynced(t time.Time)
 
 	// getLock returns the mutex for external locking (used by distributed.go).
 	getLock() *sync.Mutex
@@ -149,7 +142,8 @@ func allowOrBan(rl rateLimiter, banDuration time.Duration) (wait time.Duration, 
 		return wait, false, false
 	}
 
-	if wait = rl.whenUnsynced(t); wait == 0 {
+	if wait = rl.checkUnsynced(t); wait == 0 {
+		rl.reserveUnsynced(t)
 		return 0, false, expiredBan
 	}
 
@@ -187,7 +181,8 @@ func recordLimiterEvent(rl rateLimiter, banDuration time.Duration) (newlyBanned,
 		return false, false
 	}
 
-	if rl.recordUnsynced(t) && armAndResetUnsynced(rl, t, banDuration) {
+	rl.reserveUnsynced(t)
+	if rl.checkUnsynced(t) > 0 && armAndResetUnsynced(rl, t, banDuration) {
 		return true, expiredBan
 	}
 	return false, expiredBan

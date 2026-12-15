@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/http"
 	"path"
 	"strings"
 	"sync"
@@ -269,7 +268,7 @@ func (h Handler) distributedClusterCount(zoneName, rlKey string, window time.Dur
 
 // distributedCheckOnly performs a non-mutating up-front check for post-handler
 // zones when distributed rate limiting is enabled.
-func (h Handler) distributedCheckOnly(rl *RateLimit, rlKey string) time.Duration {
+func (h Handler) distributedCheckOnly(rl *RateLimit, rlKey string) (wait time.Duration, expiredBan bool) {
 	t := now()
 	window := time.Duration(rl.Window)
 	totalCount, oldestEvent := h.distributedClusterCount(rl.ZoneName, rlKey, window, t)
@@ -277,16 +276,12 @@ func (h Handler) distributedCheckOnly(rl *RateLimit, rlKey string) time.Duration
 	if limiter, ok := rl.limitersMap.get(rlKey); ok {
 		mu := limiter.getLock()
 		mu.Lock()
-		wait, expired := limiter.remainingBanUnsynced(t)
-		if wait > 0 {
+		if wait, expiredBan = limiter.remainingBanUnsynced(t); wait > 0 {
 			mu.Unlock()
-			return wait
+			return wait, false
 		}
 		localCount, oldestLocal := limiter.countUnsynced(t)
 		mu.Unlock()
-		if expired && h.metrics != nil {
-			h.metrics.recordBanExpired(rl.ZoneName)
-		}
 		totalCount += localCount
 		if oldestLocal.Before(oldestEvent) && oldestLocal.After(t.Add(-window)) {
 			oldestEvent = oldestLocal
@@ -294,15 +289,15 @@ func (h Handler) distributedCheckOnly(rl *RateLimit, rlKey string) time.Duration
 	}
 
 	if totalCount >= rl.MaxEvents {
-		return oldestEvent.Add(window).Sub(t)
+		return oldestEvent.Add(window).Sub(t), expiredBan
 	}
-	return 0
+	return 0, expiredBan
 }
 
-// distributedRateLimiting enforces limiter (keyed by rlKey) in consideration of all other instances in the cluster.
-// If the limit is exceeded, the response is prepared and the relevant error is returned. Otherwise, a reservation
-// is made in the local limiter and no error is returned.
-func (h Handler) distributedRateLimiting(w http.ResponseWriter, r *http.Request, repl *caddy.Replacer, limiter rateLimiter, rlKey, zoneName string, banDuration time.Duration) error {
+// distributedAllowOrBan enforces limiter (keyed by rlKey) in consideration of
+// all other instances in the cluster. Mirrors allowOrBan: wait == 0 means the
+// request is allowed (and locally reserved); wait > 0 means rejected.
+func (h Handler) distributedAllowOrBan(limiter rateLimiter, rlKey, zoneName string, banDuration time.Duration) (wait time.Duration, newlyBanned, expiredBan bool) {
 	t := now()
 	maxAllowed := limiter.MaxEvents()
 	window := limiter.Window()
@@ -310,35 +305,25 @@ func (h Handler) distributedRateLimiting(w http.ResponseWriter, r *http.Request,
 
 	mu := limiter.getLock()
 	mu.Lock()
-	if wait, expired := limiter.remainingBanUnsynced(t); wait > 0 {
-		mu.Unlock()
-		return h.rateLimitExceeded(w, r, repl, zoneName, rlKey, wait)
-	} else if expired && h.metrics != nil {
-		h.metrics.recordBanExpired(zoneName)
+	defer mu.Unlock()
+
+	if wait, expiredBan = limiter.remainingBanUnsynced(t); wait > 0 {
+		return wait, false, false
 	}
 
 	localCount, oldestLocal := limiter.countUnsynced(t)
-	totalCount := peerCount + localCount
 	if oldestLocal.Before(oldestEvent) && oldestLocal.After(t.Add(-window)) {
 		oldestEvent = oldestLocal
 	}
-	if totalCount < maxAllowed {
-		limiter.reserveUnsynced()
-		mu.Unlock()
-		return nil
+	if peerCount+localCount < maxAllowed {
+		limiter.reserveUnsynced(t)
+		return 0, false, expiredBan
 	}
 
-	wait := oldestEvent.Add(window).Sub(t)
-	newlyBanned := armAndResetUnsynced(limiter, t, banDuration)
-	if newlyBanned {
-		wait = banDuration
+	if armAndResetUnsynced(limiter, t, banDuration) {
+		return banDuration, true, expiredBan
 	}
-	mu.Unlock()
-
-	if newlyBanned {
-		h.onBanActivated(r, zoneName, rlKey, banDuration)
-	}
-	return h.rateLimitExceeded(w, r, repl, zoneName, rlKey, wait)
+	return oldestEvent.Add(window).Sub(t), false, expiredBan
 }
 
 type rlStateValue struct {

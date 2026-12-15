@@ -69,19 +69,11 @@ func (g *gcraRateLimiter) emissionInterval() time.Duration {
 func (g *gcraRateLimiter) When() time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.whenUnsynced(now())
-}
-
-func (g *gcraRateLimiter) whenUnsynced(t time.Time) time.Duration {
+	t := now()
 	if wait := g.checkUnsynced(t); wait > 0 {
 		return wait
 	}
-	if g.window > 0 {
-		if g.tat.Before(t) {
-			g.tat = t
-		}
-		g.tat = g.tat.Add(g.emissionInterval())
-	}
+	g.reserveUnsynced(t)
 	return 0
 }
 
@@ -105,22 +97,6 @@ func (g *gcraRateLimiter) checkUnsynced(t time.Time) time.Duration {
 		return allowAt.Sub(t)
 	}
 	return 0
-}
-
-func (g *gcraRateLimiter) recordUnsynced(t time.Time) bool {
-	if g.maxEvents == 0 {
-		return true
-	}
-	if g.window == 0 {
-		return false
-	}
-
-	interval := g.emissionInterval()
-	if g.tat.Before(t) {
-		g.tat = t
-	}
-	g.tat = g.tat.Add(interval)
-	return g.checkUnsynced(t) > 0
 }
 
 func (g *gcraRateLimiter) resetUnsynced() {
@@ -210,14 +186,15 @@ func (g *gcraRateLimiter) countUnsynced(ref time.Time) (int, time.Time) {
 	return count, oldestEvent
 }
 
-// reserveUnsynced makes a reservation without acquiring the lock.
-func (g *gcraRateLimiter) reserveUnsynced() {
-	t := now()
-	interval := g.emissionInterval()
+// reserveUnsynced makes a reservation at time t without acquiring the lock.
+func (g *gcraRateLimiter) reserveUnsynced(t time.Time) {
+	if g.maxEvents == 0 || g.window == 0 {
+		return
+	}
 	if g.tat.Before(t) {
 		g.tat = t
 	}
-	g.tat = g.tat.Add(interval)
+	g.tat = g.tat.Add(g.emissionInterval())
 }
 
 // getLock returns the mutex for external locking.

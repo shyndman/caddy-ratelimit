@@ -189,9 +189,6 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 						if len(args) == 0 {
 							return d.ArgErr()
 						}
-						if _, err := parseStatusMatcher(args); err != nil {
-							return d.Errf("invalid status specification: %v", err)
-						}
 						zone.Status = append(zone.Status, args...)
 
 					case "ban_duration":

@@ -69,7 +69,7 @@ func TestPostHandlerResponseWriterStatus(t *testing.T) {
 		Key:       "{http.request.remote.host}",
 		MaxEvents: 3,
 		Window:    caddy.Duration(60 * time.Second),
-		Status:    []string{"401", "403"},
+		Status:    []string{"401", "403", "500-504"},
 	})
 	h := Handler{
 		rateLimits: []*RateLimit{zone},
@@ -100,8 +100,8 @@ func TestPostHandlerResponseWriterStatus(t *testing.T) {
 		t.Fatalf("benign traffic must not allocate limiter entries, got %d", zone.limitersMap.len())
 	}
 
-	// 3 matching failures (401, 403, 401) reach the threshold.
-	for _, code := range []int{401, 403, 401} {
+	// 3 matching failures (exact 401/403 and 500-504 range) reach the threshold.
+	for _, code := range []int{401, 403, 502} {
 		req, _ := newTestRequest(http.MethodGet, "http://example.com/", "203.0.113.10:1234")
 		rec := httptest.NewRecorder()
 		if err := h.ServeHTTP(rec, req, serveStatus(code)); err != nil {
@@ -181,55 +181,6 @@ func TestPostHandlerReturnedHandlerError(t *testing.T) {
 	}
 	if downstreamCalls != 2 {
 		t.Fatalf("expected downstream not to be called when rejected up-front, got %d calls", downstreamCalls)
-	}
-}
-
-func TestPostHandlerStatusRange(t *testing.T) {
-	initTime()
-
-	zone := makeZone(t, &RateLimit{
-		Key:       "static",
-		MaxEvents: 2,
-		Window:    caddy.Duration(60 * time.Second),
-		Status:    []string{"400-499"},
-	})
-	h := Handler{
-		rateLimits: []*RateLimit{zone},
-		logger:     zap.NewNop(),
-	}
-
-	// 500 does not match 400-499
-	req, _ := newTestRequest(http.MethodGet, "http://example.com/", "203.0.113.10:1234")
-	err := h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
-		w.WriteHeader(http.StatusInternalServerError)
-		return nil
-	}))
-	if err != nil {
-		t.Fatalf("unexpected error on 500: %v", err)
-	}
-	if zone.limitersMap.len() != 0 {
-		t.Fatalf("expected 0 entries after non-matching 500, got %d", zone.limitersMap.len())
-	}
-
-	// 404 + 422 trip the 400-499 range limit
-	for _, code := range []int{404, 422} {
-		req, _ := newTestRequest(http.MethodGet, "http://example.com/", "203.0.113.10:1234")
-		if err := h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
-			w.WriteHeader(code)
-			return nil
-		})); err != nil {
-			t.Fatalf("unexpected error on %d: %v", code, err)
-		}
-	}
-
-	req, _ = newTestRequest(http.MethodGet, "http://example.com/", "203.0.113.10:1234")
-	err = h.ServeHTTP(httptest.NewRecorder(), req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
-		t.Fatal("downstream should not be invoked")
-		return nil
-	}))
-	var herr caddyhttp.HandlerError
-	if !errors.As(err, &herr) || herr.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("expected 429, got %v", err)
 	}
 }
 

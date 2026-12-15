@@ -173,7 +173,7 @@ func TestSlidingWindowReserveUnsynced(t *testing.T) {
 
 	mu := sw.getLock()
 	mu.Lock()
-	sw.reserveUnsynced()
+	sw.reserveUnsynced(now())
 	count, _ := sw.countUnsynced(now())
 	mu.Unlock()
 

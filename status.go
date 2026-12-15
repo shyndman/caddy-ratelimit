@@ -37,67 +37,39 @@ type statusRange struct {
 
 // statusMatcher matches HTTP response status codes against configured exact
 // codes and inclusive ranges.
-type statusMatcher struct {
-	ranges []statusRange
-}
+type statusMatcher []statusRange
 
 // parseStatusMatcher parses status specifications such as "401" or "400-499".
 func parseStatusMatcher(specs []string) (statusMatcher, error) {
-	if len(specs) == 0 {
-		return statusMatcher{}, nil
-	}
-
-	ranges := make([]statusRange, 0, len(specs))
+	ranges := make(statusMatcher, 0, len(specs))
 	for _, raw := range specs {
-		r, err := parseStatusSpec(raw)
+		loStr, hiStr, isRange := strings.Cut(strings.TrimSpace(raw), "-")
+		lo, err := parseHTTPStatusCode(loStr)
 		if err != nil {
-			return statusMatcher{}, err
+			return nil, fmt.Errorf("invalid status %q: %w", raw, err)
 		}
-		ranges = append(ranges, r)
+		hi := lo
+		if isRange {
+			hi, err = parseHTTPStatusCode(hiStr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid status range %q: %w", raw, err)
+			}
+			if lo > hi {
+				return nil, fmt.Errorf("invalid status range %q: start %d is greater than end %d", raw, lo, hi)
+			}
+		}
+		ranges = append(ranges, statusRange{min: lo, max: hi})
 	}
-
-	return statusMatcher{ranges: ranges}, nil
-}
-
-func (m statusMatcher) enabled() bool {
-	return len(m.ranges) > 0
+	return ranges, nil
 }
 
 func (m statusMatcher) match(code int) bool {
-	for _, r := range m.ranges {
+	for _, r := range m {
 		if code >= r.min && code <= r.max {
 			return true
 		}
 	}
 	return false
-}
-
-func parseStatusSpec(raw string) (statusRange, error) {
-	spec := strings.TrimSpace(raw)
-	if spec == "" {
-		return statusRange{}, fmt.Errorf("empty status code specification")
-	}
-
-	if loStr, hiStr, isRange := strings.Cut(spec, "-"); isRange {
-		lo, err := parseHTTPStatusCode(loStr)
-		if err != nil {
-			return statusRange{}, fmt.Errorf("invalid status range %q: %w", raw, err)
-		}
-		hi, err := parseHTTPStatusCode(hiStr)
-		if err != nil {
-			return statusRange{}, fmt.Errorf("invalid status range %q: %w", raw, err)
-		}
-		if lo > hi {
-			return statusRange{}, fmt.Errorf("invalid status range %q: start %d is greater than end %d", raw, lo, hi)
-		}
-		return statusRange{min: lo, max: hi}, nil
-	}
-
-	code, err := parseHTTPStatusCode(spec)
-	if err != nil {
-		return statusRange{}, fmt.Errorf("invalid status code %q: %w", raw, err)
-	}
-	return statusRange{min: code, max: code}, nil
 }
 
 func parseHTTPStatusCode(s string) (int, error) {

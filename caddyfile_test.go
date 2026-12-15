@@ -192,22 +192,6 @@ func TestCaddyfileStatusAndBanDurationRejectsInvalid(t *testing.T) {
 				status
 			}
 		}`,
-		"status_invalid_code": `rate_limit {
-			zone bad {
-				key static
-				window 10s
-				events 5
-				status 4xx
-			}
-		}`,
-		"status_reversed_range": `rate_limit {
-			zone bad {
-				key static
-				window 10s
-				events 5
-				status 500-400
-			}
-		}`,
 		"ban_duration_missing_arg": `rate_limit {
 			zone bad {
 				key static

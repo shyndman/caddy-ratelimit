@@ -101,10 +101,6 @@ type RateLimit struct {
 	limitersMap *rateLimitersMap
 }
 
-func (rl *RateLimit) isPostHandler() bool {
-	return rl.statusMatcher.enabled()
-}
-
 func (rl *RateLimit) provision(ctx caddy.Context, name string) error {
 	if rl.Window <= 0 {
 		return fmt.Errorf("window must be greater than zero")

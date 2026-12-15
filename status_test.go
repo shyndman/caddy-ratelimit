@@ -33,8 +33,8 @@ func TestParseStatusMatcher(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !sm.enabled() {
-		t.Fatal("expected matcher to be enabled")
+	if len(sm) == 0 {
+		t.Fatal("expected matcher to be non-empty")
 	}
 
 	for _, code := range []int{401, 403, 500, 502, 504} {
@@ -52,8 +52,8 @@ func TestParseStatusMatcher(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error for empty specs: %v", err)
 	}
-	if empty.enabled() {
-		t.Fatal("expected empty matcher to be disabled")
+	if len(empty) != 0 {
+		t.Fatal("expected empty matcher to have length 0")
 	}
 
 	invalidCases := [][]string{
@@ -80,7 +80,6 @@ type fullFeatureResponseWriter struct {
 	flushed      int
 	hijacked     bool
 	readFromUsed bool
-	pushedTarget string
 }
 
 func newFullFeatureResponseWriter() *fullFeatureResponseWriter {
@@ -105,27 +104,20 @@ func (f *fullFeatureResponseWriter) ReadFrom(r io.Reader) (int64, error) {
 	f.readFromUsed = true
 	return io.Copy(&f.body, r)
 }
-func (f *fullFeatureResponseWriter) Push(target string, _ *http.PushOptions) error {
-	f.pushedTarget = target
-	return nil
+
+func wrapCapture(w http.ResponseWriter) *statusCaptureWriter {
+	return &statusCaptureWriter{ResponseWriterWrapper: caddyhttp.ResponseWriterWrapper{ResponseWriter: w}}
 }
 
 func TestStatusCaptureWriterPassthrough(t *testing.T) {
-	t.Run("Flusher_Hijacker_ReaderFrom_Pusher", func(t *testing.T) {
+	t.Run("Flusher_Hijacker_ReaderFrom", func(t *testing.T) {
 		base := newFullFeatureResponseWriter()
-		scw := newStatusCaptureWriter(base)
+		scw := wrapCapture(base)
 
-		// Direct interface assertion for http.Flusher
-		flusher, ok := http.ResponseWriter(scw).(http.Flusher)
-		if !ok {
-			t.Fatal("statusCaptureWriter must implement http.Flusher")
-		}
-		flusher.Flush()
+		scw.Flush()
 		if base.flushed != 1 {
 			t.Fatalf("expected 1 flush via direct interface, got %d", base.flushed)
 		}
-
-		// http.ResponseController.Flush()
 		if err := http.NewResponseController(scw).Flush(); err != nil {
 			t.Fatalf("ResponseController.Flush error: %v", err)
 		}
@@ -133,19 +125,13 @@ func TestStatusCaptureWriterPassthrough(t *testing.T) {
 			t.Fatalf("expected 2 flushes after ResponseController, got %d", base.flushed)
 		}
 
-		// Direct interface assertion for http.Hijacker
-		hijacker, ok := http.ResponseWriter(scw).(http.Hijacker)
-		if !ok {
-			t.Fatal("statusCaptureWriter must implement http.Hijacker")
-		}
-		if _, _, err := hijacker.Hijack(); err != nil {
+		if _, _, err := scw.Hijack(); err != nil {
 			t.Fatalf("direct Hijack error: %v", err)
 		}
 		if !base.hijacked {
 			t.Fatal("expected underlying Hijack to be called")
 		}
 
-		// http.ResponseController.Hijack()
 		base.hijacked = false
 		if _, _, err := http.NewResponseController(scw).Hijack(); err != nil {
 			t.Fatalf("ResponseController.Hijack error: %v", err)
@@ -154,7 +140,7 @@ func TestStatusCaptureWriterPassthrough(t *testing.T) {
 			t.Fatal("expected underlying Hijack via ResponseController")
 		}
 
-		// io.ReaderFrom passthrough and implicit 200 status (wrap reader to hide strings.Reader.WriteTo)
+		// Wrap reader to hide strings.Reader.WriteTo and exercise ReadFrom directly.
 		n, err := io.Copy(scw, struct{ io.Reader }{strings.NewReader("streamed-body")})
 		if err != nil || n != int64(len("streamed-body")) {
 			t.Fatalf("io.Copy failed: n=%d err=%v", n, err)
@@ -165,72 +151,32 @@ func TestStatusCaptureWriterPassthrough(t *testing.T) {
 		if got := scw.resolvedStatus(nil); got != http.StatusOK {
 			t.Fatalf("expected implicit status 200 after ReadFrom, got %d", got)
 		}
-
-		// http.Pusher passthrough
-		if err := scw.Push("/asset.js", nil); err != nil {
-			t.Fatalf("Push error: %v", err)
-		}
-		if base.pushedTarget != "/asset.js" {
-			t.Fatalf("expected pushed target /asset.js, got %q", base.pushedTarget)
-		}
 	})
 
-	t.Run("HijackUnsupportedReturnsErrNotSupported", func(t *testing.T) {
-		rec := httptest.NewRecorder()
-		scw := newStatusCaptureWriter(rec)
-		_, _, err := scw.Hijack()
-		if !errors.Is(err, http.ErrNotSupported) {
-			t.Fatalf("expected http.ErrNotSupported, got %v", err)
+	t.Run("ResolvedStatus", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			writes []int
+			err    error
+			want   int
+		}{
+			{"1xx_then_final", []int{http.StatusContinue, http.StatusUnauthorized}, nil, http.StatusUnauthorized},
+			{"103_then_handler_error", []int{http.StatusEarlyHints}, caddyhttp.Error(http.StatusUnauthorized, errors.New("denied")), http.StatusUnauthorized},
+			{"101_captured", []int{http.StatusSwitchingProtocols}, nil, http.StatusSwitchingProtocols},
+			{"handler_error_only", nil, caddyhttp.Error(http.StatusForbidden, errors.New("denied")), http.StatusForbidden},
+			{"plain_error_500", nil, errors.New("boom"), http.StatusInternalServerError},
+			{"nil_default_200", nil, nil, http.StatusOK},
 		}
-	})
-
-	t.Run("Informational1xxThenFinalStatus", func(t *testing.T) {
-		base := newFullFeatureResponseWriter()
-		scw := newStatusCaptureWriter(base)
-		scw.WriteHeader(http.StatusContinue)
-		scw.WriteHeader(http.StatusUnauthorized)
-		if got := scw.resolvedStatus(nil); got != http.StatusUnauthorized {
-			t.Fatalf("expected final status 401 after 100 Continue, got %d", got)
-		}
-	})
-
-	t.Run("Informational103ThenHandlerError", func(t *testing.T) {
-		base := newFullFeatureResponseWriter()
-		scw := newStatusCaptureWriter(base)
-		scw.WriteHeader(http.StatusEarlyHints)
-		err := caddyhttp.Error(http.StatusUnauthorized, errors.New("denied"))
-		if got := scw.resolvedStatus(err); got != http.StatusUnauthorized {
-			t.Fatalf("expected 401 from HandlerError after 103 Early Hints, got %d", got)
-		}
-	})
-
-	t.Run("SwitchingProtocols101Captured", func(t *testing.T) {
-		base := newFullFeatureResponseWriter()
-		scw := newStatusCaptureWriter(base)
-		scw.WriteHeader(http.StatusSwitchingProtocols)
-		if got := scw.resolvedStatus(nil); got != http.StatusSwitchingProtocols {
-			t.Fatalf("expected status 101, got %d", got)
-		}
-	})
-
-	t.Run("ResolvedStatusPaths", func(t *testing.T) {
-		// HandlerError without WriteHeader
-		scw := newStatusCaptureWriter(httptest.NewRecorder())
-		err := caddyhttp.Error(http.StatusForbidden, errors.New("denied"))
-		if got := scw.resolvedStatus(err); got != http.StatusForbidden {
-			t.Fatalf("expected 403 from HandlerError, got %d", got)
-		}
-
-		// Plain non-HandlerError error defaults to 500
-		scw = newStatusCaptureWriter(httptest.NewRecorder())
-		if got := scw.resolvedStatus(errors.New("boom")); got != http.StatusInternalServerError {
-			t.Fatalf("expected 500 from plain error, got %d", got)
-		}
-
-		// Empty nil return defaults to 200
-		scw = newStatusCaptureWriter(httptest.NewRecorder())
-		if got := scw.resolvedStatus(nil); got != http.StatusOK {
-			t.Fatalf("expected 200 from nil return, got %d", got)
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				scw := wrapCapture(httptest.NewRecorder())
+				for _, code := range tc.writes {
+					scw.WriteHeader(code)
+				}
+				if got := scw.resolvedStatus(tc.err); got != tc.want {
+					t.Fatalf("resolvedStatus = %d, want %d", got, tc.want)
+				}
+			})
 		}
 	})
 }

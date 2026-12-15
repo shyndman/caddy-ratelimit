@@ -54,16 +54,11 @@ func newRingBufferRateLimiter(maxEvents int, window time.Duration) *ringBufferRa
 func (r *ringBufferRateLimiter) When() time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.whenUnsynced(now())
-}
-
-func (r *ringBufferRateLimiter) whenUnsynced(t time.Time) time.Duration {
+	t := now()
 	if wait := r.checkUnsynced(t); wait > 0 {
 		return wait
 	}
-	if len(r.ring) > 0 {
-		r.reserveAt(t)
-	}
+	r.reserveUnsynced(t)
 	return 0
 }
 
@@ -73,7 +68,12 @@ func (r *ringBufferRateLimiter) allowed() bool {
 	if len(r.ring) == 0 {
 		return false
 	}
-	return r.whenUnsynced(now()) == 0
+	t := now()
+	if r.checkUnsynced(t) > 0 {
+		return false
+	}
+	r.reserveUnsynced(t)
+	return true
 }
 
 func (r *ringBufferRateLimiter) checkUnsynced(t time.Time) time.Duration {
@@ -91,38 +91,9 @@ func (r *ringBufferRateLimiter) checkUnsynced(t time.Time) time.Duration {
 	return 0
 }
 
-func (r *ringBufferRateLimiter) recordUnsynced(t time.Time) bool {
-	if len(r.ring) == 0 {
-		return true
-	}
-	if r.window == 0 {
-		return false
-	}
-	r.reserveAt(t)
-	return r.checkUnsynced(t) > 0
-}
-
 func (r *ringBufferRateLimiter) resetUnsynced() {
 	clear(r.ring)
 	r.cursor = 0
-}
-
-// reserveAt claims the current spot in the ring buffer at time t
-// and advances the cursor. Caller must hold r.mu.
-func (r *ringBufferRateLimiter) reserveAt(t time.Time) {
-	r.ring[r.cursor] = t
-	r.advance()
-}
-
-// reserve claims the current spot in the ring buffer
-// and advances the cursor.
-// It is NOT safe for concurrent use, so it must
-// be called inside a lock on r.mu.
-func (r *ringBufferRateLimiter) reserve() {
-	if len(r.ring) == 0 {
-		return
-	}
-	r.reserveAt(now())
 }
 
 // advance moves the cursor to the next position.
@@ -257,9 +228,13 @@ func (r *ringBufferRateLimiter) countUnsynced(ref time.Time) (int, time.Time) {
 	return len(r.ring), r.ring[r.cursor]
 }
 
-// reserveUnsynced makes a reservation without acquiring the lock.
-func (r *ringBufferRateLimiter) reserveUnsynced() {
-	r.reserve()
+// reserveUnsynced makes a reservation at time t without acquiring the lock.
+func (r *ringBufferRateLimiter) reserveUnsynced(t time.Time) {
+	if len(r.ring) == 0 || r.window == 0 {
+		return
+	}
+	r.ring[r.cursor] = t
+	r.advance()
 }
 
 // getLock returns the mutex for external locking.

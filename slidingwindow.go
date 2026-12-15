@@ -62,16 +62,11 @@ func newSlidingWindowRateLimiter(maxEvents int, window time.Duration) *slidingWi
 func (s *slidingWindowRateLimiter) When() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.whenUnsynced(now())
-}
-
-func (s *slidingWindowRateLimiter) whenUnsynced(t time.Time) time.Duration {
+	t := now()
 	if wait := s.checkUnsynced(t); wait > 0 {
 		return wait
 	}
-	if s.window > 0 {
-		s.currCount++
-	}
+	s.reserveUnsynced(t)
 	return 0
 }
 
@@ -113,18 +108,6 @@ func (s *slidingWindowRateLimiter) checkUnsynced(t time.Time) time.Duration {
 	return s.currStart.Add(s.window).Sub(t)
 }
 
-func (s *slidingWindowRateLimiter) recordUnsynced(t time.Time) bool {
-	if s.maxEvents == 0 {
-		return true
-	}
-	if s.window == 0 {
-		return false
-	}
-	s.advanceWindowAt(t)
-	s.currCount++
-	return s.checkUnsynced(t) > 0
-}
-
 func (s *slidingWindowRateLimiter) resetUnsynced() {
 	s.prevCount = 0
 	s.currCount = 0
@@ -134,9 +117,6 @@ func (s *slidingWindowRateLimiter) resetUnsynced() {
 // advanceWindowAt rotates windows if the current one has expired at time t.
 // NOT safe for concurrent use; must be called under s.mu.
 func (s *slidingWindowRateLimiter) advanceWindowAt(t time.Time) {
-	if s.window == 0 {
-		return
-	}
 	elapsed := t.Sub(s.currStart)
 	if elapsed >= s.window {
 		// How many full windows have passed?
@@ -155,9 +135,6 @@ func (s *slidingWindowRateLimiter) advanceWindowAt(t time.Time) {
 // weightedCountAt returns the interpolated event count across the sliding window at time t.
 // NOT safe for concurrent use; must be called under s.mu.
 func (s *slidingWindowRateLimiter) weightedCountAt(t time.Time) float64 {
-	if s.window == 0 {
-		return 0
-	}
 	elapsed := t.Sub(s.currStart)
 	if elapsed < 0 {
 		elapsed = 0
@@ -248,9 +225,12 @@ func (s *slidingWindowRateLimiter) countUnsynced(ref time.Time) (int, time.Time)
 	return count, oldestEvent
 }
 
-// reserveUnsynced makes a reservation without acquiring the lock.
-func (s *slidingWindowRateLimiter) reserveUnsynced() {
-	s.advanceWindowAt(now())
+// reserveUnsynced makes a reservation at time t without acquiring the lock.
+func (s *slidingWindowRateLimiter) reserveUnsynced(t time.Time) {
+	if s.maxEvents == 0 || s.window == 0 {
+		return
+	}
+	s.advanceWindowAt(t)
 	s.currCount++
 }
 
