@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// This file defines per-zone RateLimit configuration and the bounded
+// rateLimitersMap container (max_keys eviction, sweeps, and distributed snapshots).
 package caddyrl
 
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
@@ -78,7 +81,22 @@ type RateLimit struct {
 	// exhaustion vector (rotating-IP floods, wildcard subdomains).
 	MaxKeys int `json:"max_keys,omitempty"`
 
-	matcherSets caddyhttp.MatcherSets
+	// Status configures response status codes or inclusive ranges (for example,
+	// "401", "403", or "400-499") that trigger counting in post-handler mode.
+	// When empty, the zone runs in pre-handler mode and counts every matching
+	// incoming request. When non-empty, the zone checks up-front before
+	// invoking the next handler and only records an event if the downstream
+	// response matches one of these status codes.
+	Status []string `json:"status,omitempty"`
+
+	// BanDuration is an optional lockout duration applied when a key trips this
+	// zone's threshold. While banned, requests are rejected immediately before
+	// reaching downstream handlers, and the ban survives background sweeps
+	// until it expires. Retries during an active ban do not extend it.
+	BanDuration caddy.Duration `json:"ban_duration,omitempty"`
+
+	matcherSets   caddyhttp.MatcherSets
+	statusMatcher statusMatcher
 
 	limitersMap *rateLimitersMap
 }
@@ -90,6 +108,9 @@ func (rl *RateLimit) provision(ctx caddy.Context, name string) error {
 	if rl.MaxEvents < 0 {
 		return fmt.Errorf("max_events must be at least zero")
 	}
+	if rl.BanDuration < 0 {
+		return fmt.Errorf("ban_duration must be at least zero")
+	}
 	if rl.IPv4Prefix < 0 || rl.IPv4Prefix > 32 {
 		return fmt.Errorf("ipv4_prefix must be between 0 and 32")
 	}
@@ -97,8 +118,14 @@ func (rl *RateLimit) provision(ctx caddy.Context, name string) error {
 		return fmt.Errorf("ipv6_prefix must be between 0 and 128")
 	}
 	if rl.MaxKeys <= 0 {
-		rl.MaxKeys = 100_000
+		rl.MaxKeys = defaultMaxKeys
 	}
+
+	sm, err := parseStatusMatcher(rl.Status)
+	if err != nil {
+		return err
+	}
+	rl.statusMatcher = sm
 
 	switch rl.Algorithm {
 	case "", "ring_buffer", "sliding_window", "gcra":
@@ -149,11 +176,12 @@ type rateLimitersMap struct {
 	// cap on distinct keys (0 = unbounded; provision always sets it),
 	// plus zone identity/logging for the at-cap warning — all guarded
 	// by limitersMu
-	maxKeys      int
-	zoneName     string
-	logger       *zap.Logger
-	lastCapWarn  time.Time
-	lastCapSweep time.Time
+	maxKeys        int
+	zoneName       string
+	logger         *zap.Logger
+	lastCapWarn    time.Time
+	lastCapSweep   time.Time
+	metricsEnabled atomic.Bool
 }
 
 func newRateLimiterMap(algorithm string) *rateLimitersMap {
@@ -172,6 +200,23 @@ func (rlm *rateLimitersMap) configure(maxKeys int, zoneName string, logger *zap.
 	rlm.maxKeys = maxKeys
 	rlm.zoneName = zoneName
 	rlm.logger = logger
+}
+
+// get returns an existing rate limiter for key without inserting or evicting.
+func (rlm *rateLimitersMap) get(key string) (rateLimiter, bool) {
+	rlm.limitersMu.Lock()
+	defer rlm.limitersMu.Unlock()
+
+	limiter, ok := rlm.limiters[key]
+	return limiter, ok
+}
+
+// len returns the current number of tracked keys in the zone.
+func (rlm *rateLimitersMap) len() int {
+	rlm.limitersMu.Lock()
+	defer rlm.limitersMu.Unlock()
+
+	return len(rlm.limiters)
 }
 
 // getOrInsert returns an existing rate limiter from the map, or inserts a new
@@ -195,6 +240,9 @@ func (rlm *rateLimitersMap) getOrInsert(key string, maxEvents int, window time.D
 	return limiter
 }
 
+// defaultMaxKeys bounds distinct keys per zone when max_keys is not configured.
+const defaultMaxKeys = 100_000
+
 // capEvictBatch is how many entries makeRoom evicts when the sweep reclaims
 // nothing, keeping collateral damage to live limiters small.
 const capEvictBatch = 10
@@ -205,6 +253,9 @@ const capEvictBatch = 10
 // every request in the zone serializes behind them.
 const capSweepInterval = time.Second
 
+// capWarnInterval rate-limits at-cap warning logs to avoid log floods.
+const capWarnInterval = time.Minute
+
 // makeRoom frees space for a new key when the zone is at maxKeys: it sweeps
 // this zone's expired entries (at most once per capSweepInterval), and if the
 // map is still full it evicts a small random batch (map iteration order is
@@ -213,14 +264,27 @@ const capSweepInterval = time.Second
 // eviction is about as good as LRU against rotating-key attackers, who get
 // fresh buckets either way. The caller must hold limitersMu.
 func (rlm *rateLimitersMap) makeRoom() {
-	if t := now(); t.Sub(rlm.lastCapSweep) >= capSweepInterval {
+	t := now()
+	if t.Sub(rlm.lastCapSweep) >= capSweepInterval {
 		rlm.lastCapSweep = t
 		rlm.sweepUnsynced()
 	}
 
 	if len(rlm.limiters) >= rlm.maxKeys {
+		// Prefer evicting non-banned entries so active lockouts survive
+		// rotating-key floods; bound the scan to keep eviction O(1).
 		evicted := 0
-		for key := range rlm.limiters {
+		scanned := 0
+		const maxNonBanScan = capEvictBatch * 4
+		for key, rl := range rlm.limiters {
+			scanned++
+			mu := rl.getLock()
+			mu.Lock()
+			wait, _ := rl.remainingBanUnsynced(t)
+			mu.Unlock()
+			if wait > 0 && scanned <= maxNonBanScan {
+				continue
+			}
 			delete(rlm.limiters, key)
 			evicted++
 			if evicted >= capEvictBatch {
@@ -229,8 +293,8 @@ func (rlm *rateLimitersMap) makeRoom() {
 		}
 	}
 
-	if rlm.logger != nil && now().Sub(rlm.lastCapWarn) >= time.Minute {
-		rlm.lastCapWarn = now()
+	if rlm.logger != nil && t.Sub(rlm.lastCapWarn) >= capWarnInterval {
+		rlm.lastCapWarn = t
 		rlm.logger.Warn("rate limit zone hit max_keys; making room for new keys",
 			zap.String("zone", rlm.zoneName),
 			zap.Int("max_keys", rlm.maxKeys))
@@ -248,26 +312,35 @@ func (rlm *rateLimitersMap) updateAll(maxEvents int, window time.Duration) {
 	}
 }
 
-// sweep cleans up expired rate limit states.
-func (rlm *rateLimitersMap) sweep() {
+// sweep cleans up expired rate limit states and returns the remaining key and
+// active ban counts.
+func (rlm *rateLimitersMap) sweep() (keysCount, activeBans int) {
 	rlm.limitersMu.Lock()
 	defer rlm.limitersMu.Unlock()
-	rlm.sweepUnsynced()
+	return rlm.sweepUnsynced()
 }
 
-// sweepUnsynced removes expired rate limit states from this zone. The caller
-// must hold limitersMu (makeRoom runs at the cap with the mutex already held,
-// so calling the locking sweep() there would self-deadlock).
-func (rlm *rateLimitersMap) sweepUnsynced() {
+// sweepUnsynced removes expired rate limit states from this zone while keeping
+// actively banned keys intact until their ban expires. The caller must hold
+// limitersMu (makeRoom runs at the cap with the mutex already held, so calling
+// the locking sweep() there would self-deadlock).
+func (rlm *rateLimitersMap) sweepUnsynced() (keysCount, activeBans int) {
+	t := now()
 	for key, rl := range rlm.limiters {
 		mu := rl.getLock()
 		mu.Lock()
+
+		if wait, _ := rl.remainingBanUnsynced(t); wait > 0 {
+			activeBans++
+			mu.Unlock()
+			continue
+		}
 
 		// Use countUnsynced to check if any events are still in the window.
 		// If count is 0, the limiter has expired and can be removed.
 		// NOTE: we must NOT call MaxEvents()/Window() here as they
 		// acquire the same mutex we already hold via getLock().
-		count, _ := rl.countUnsynced(now())
+		count, _ := rl.countUnsynced(t)
 
 		if count == 0 {
 			delete(rlm.limiters, key)
@@ -275,6 +348,7 @@ func (rlm *rateLimitersMap) sweepUnsynced() {
 
 		mu.Unlock()
 	}
+	return len(rlm.limiters), activeBans
 }
 
 // rlStateForZone returns the state of all rate limiters in the map.

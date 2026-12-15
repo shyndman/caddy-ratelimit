@@ -69,13 +69,15 @@ func parseHandlerDirectives(helper httpcaddyfile.Helper) (caddyhttp.MiddlewareHa
 //
 //	rate_limit {
 //	    zone <name> {
-//	        key         <string>
-//	        window      <duration>
-//	        events      <max_events>
-//	        max_keys    <int>
-//	        algorithm   <ring_buffer|sliding_window|gcra>
-//	        ipv4_prefix <bits>
-//	        ipv6_prefix <bits>
+//	        key          <string>
+//	        window       <duration>
+//	        events       <max_events>
+//	        max_keys     <int>
+//	        algorithm    <ring_buffer|sliding_window|gcra>
+//	        ipv4_prefix  <bits>
+//	        ipv6_prefix  <bits>
+//	        status       <code|min-max>...
+//	        ban_duration <duration>
 //	        match {
 //	        	<matchers>
 //	        }
@@ -181,6 +183,29 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 							return d.Errf("invalid max keys integer '%s': %v", d.Val(), err)
 						}
 						zone.MaxKeys = maxKeys
+
+					case "status":
+						args := d.RemainingArgs()
+						if len(args) == 0 {
+							return d.ArgErr()
+						}
+						zone.Status = append(zone.Status, args...)
+
+					case "ban_duration":
+						if !d.NextArg() {
+							return d.ArgErr()
+						}
+						if zone.BanDuration != 0 {
+							return d.Errf("zone ban_duration already specified: %v", zone.BanDuration)
+						}
+						dur, err := caddy.ParseDuration(d.Val())
+						if err != nil {
+							return d.Errf("invalid ban_duration '%s': %v", d.Val(), err)
+						}
+						if d.NextArg() {
+							return d.ArgErr()
+						}
+						zone.BanDuration = caddy.Duration(dur)
 
 					case "match":
 						matcherSet, err := caddyhttp.ParseCaddyfileNestedMatcherSet(d)

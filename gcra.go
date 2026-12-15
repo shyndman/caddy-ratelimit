@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// This file implements the Generic Cell Rate Algorithm (GCRA) rate limiter.
 package caddyrl
 
 import (
@@ -35,6 +36,7 @@ type gcraRateLimiter struct {
 	window    time.Duration
 	maxEvents int
 	tat       time.Time // theoretical arrival time
+	banState
 }
 
 // newGCRARateLimiter creates a new GCRA rate limiter allowing maxEvents
@@ -67,37 +69,38 @@ func (g *gcraRateLimiter) emissionInterval() time.Duration {
 func (g *gcraRateLimiter) When() time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	t := now()
+	if wait := g.checkUnsynced(t); wait > 0 {
+		return wait
+	}
+	g.reserveUnsynced(t)
+	return 0
+}
 
+func (g *gcraRateLimiter) checkUnsynced(t time.Time) time.Duration {
 	if g.maxEvents == 0 {
-		return g.window // no events allowed
+		return g.window
 	}
 	if g.window == 0 {
-		return 0 // all events allowed
+		return 0
 	}
 
-	t := now()
 	interval := g.emissionInterval()
-
-	// If TAT is zero (first request), or TAT is in the past, set it to now
 	newTAT := g.tat
 	if newTAT.Before(t) {
 		newTAT = t
 	}
 
-	// The burst offset is (maxEvents - 1) * interval, which allows exactly
-	// maxEvents events in a burst. This differs from using the full window
-	// (maxEvents * interval) which would allow maxEvents + 1.
 	burstOffset := time.Duration(g.maxEvents-1) * interval
 	allowAt := newTAT.Add(-burstOffset)
-
 	if t.Before(allowAt) {
-		// Too early — request would exceed the rate limit
 		return allowAt.Sub(t)
 	}
-
-	// Allow the event and advance TAT by one emission interval
-	g.tat = newTAT.Add(interval)
 	return 0
+}
+
+func (g *gcraRateLimiter) resetUnsynced() {
+	g.tat = time.Time{}
 }
 
 // MaxEvents returns the maximum number of events allowed in the window.
@@ -183,14 +186,15 @@ func (g *gcraRateLimiter) countUnsynced(ref time.Time) (int, time.Time) {
 	return count, oldestEvent
 }
 
-// reserveUnsynced makes a reservation without acquiring the lock.
-func (g *gcraRateLimiter) reserveUnsynced() {
-	t := now()
-	interval := g.emissionInterval()
+// reserveUnsynced makes a reservation at time t without acquiring the lock.
+func (g *gcraRateLimiter) reserveUnsynced(t time.Time) {
+	if g.maxEvents == 0 || g.window == 0 {
+		return
+	}
 	if g.tat.Before(t) {
 		g.tat = t
 	}
-	g.tat = g.tat.Add(interval)
+	g.tat = g.tat.Add(g.emissionInterval())
 }
 
 // getLock returns the mutex for external locking.

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddytest"
@@ -135,6 +136,85 @@ func TestCaddyfileMaxKeysRejectsInvalid(t *testing.T) {
 				events 5
 				max_keys 5000
 				max_keys 6000
+			}
+		}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var h Handler
+			if err := h.UnmarshalCaddyfile(caddyfile.NewTestDispenser(config)); err == nil {
+				t.Fatal("expected an error, got none")
+			}
+		})
+	}
+}
+
+func TestCaddyfileStatusAndBanDurationParsing(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`rate_limit {
+		zone auth_fail {
+			key {http.request.remote.host}
+			window 1m
+			events 10
+			status 401 403
+			status 500-504
+			ban_duration 15m
+		}
+	}`)
+
+	var h Handler
+	if err := h.UnmarshalCaddyfile(d); err != nil {
+		t.Fatalf("unmarshaling caddyfile: %v", err)
+	}
+	if len(h.RateLimits) != 1 {
+		t.Fatalf("expected 1 zone, got %d", len(h.RateLimits))
+	}
+	zone := h.RateLimits[0]
+	wantStatus := []string{"401", "403", "500-504"}
+	if len(zone.Status) != len(wantStatus) {
+		t.Fatalf("expected status %v, got %v", wantStatus, zone.Status)
+	}
+	for i, w := range wantStatus {
+		if zone.Status[i] != w {
+			t.Fatalf("status[%d] = %q, want %q", i, zone.Status[i], w)
+		}
+	}
+	if got := time.Duration(zone.BanDuration); got != 15*time.Minute {
+		t.Fatalf("expected ban_duration 15m, got %v", got)
+	}
+}
+
+func TestCaddyfileStatusAndBanDurationRejectsInvalid(t *testing.T) {
+	for name, config := range map[string]string{
+		"status_missing_arg": `rate_limit {
+			zone bad {
+				key static
+				window 10s
+				events 5
+				status
+			}
+		}`,
+		"ban_duration_missing_arg": `rate_limit {
+			zone bad {
+				key static
+				window 10s
+				events 5
+				ban_duration
+			}
+		}`,
+		"ban_duration_invalid": `rate_limit {
+			zone bad {
+				key static
+				window 10s
+				events 5
+				ban_duration forever
+			}
+		}`,
+		"ban_duration_duplicate": `rate_limit {
+			zone bad {
+				key static
+				window 10s
+				events 5
+				ban_duration 5m
+				ban_duration 10m
 			}
 		}`,
 	} {

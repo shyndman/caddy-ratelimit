@@ -7,23 +7,17 @@ This module implements both internal and distributed HTTP rate limiting. Request
 
 ## Features
 
-- Multiple rate limit zones
-  - Static or dynamic
-  - Can be based on request host, header, remote IP, client IP, etc.
-- Sliding window algorithm
-- Scalable ring buffer implementation
-  - Buffer pooling
-  - Goroutines: 1 (to clean up old buffers)
-  - Memory `O(Kn)` where:
-    - `K` = events allowed in window (constant, configurable)
-    - `n` = number of rate limits allocated in zone (configured by zone key; constant or dynamic)
-- RL state persisted through config reloads
-- Automatically sets Retry-After header
-- Optional jitter for retry times
-- Configurable memory management
-- Distributed rate limiting across a cluster
-- Network-prefix (subnet) grouping for IP-based keys
-- Prometheus metrics
+- Multiple rate limit zones (evaluated in configured order)
+  - Static or dynamic keys
+  - Pre-handler (count every matching request) and post-handler (status-code-triggered) modes
+  - Optional ban/lockout duration independent of the detection window
+- Configurable limiter algorithms: `ring_buffer` (default), `sliding_window`, and `gcra`
+- Bounded per-zone key maps (`max_keys`, default 100000) with time-gated expired sweep and eviction
+- Reload-safe refcounted global sweeper and state persistence across config reloads
+- Automatically sets `Retry-After` header (with optional jitter)
+- Network-prefix (subnet) grouping for IP-based keys (`ipv4_prefix`, `ipv6_prefix`)
+- Cardinality-safe Prometheus metrics (zone-level aggregates by default; per-key labels opt-in)
+- Distributed rate limiting across a cluster (lazy storage init when unused)
 - Caddyfile support
 
 **PLANNED:**
@@ -37,7 +31,7 @@ This module implements both internal and distributed HTTP rate limiting. Request
 To build Caddy with this module, use [xcaddy](https://github.com/caddyserver/xcaddy):
 
 ```bash
-$ xcaddy build --with github.com/mholt/caddy-ratelimit
+$ xcaddy build --with github.com/shyndman/caddy-ratelimit
 ```
 
 ## Overview
@@ -79,7 +73,9 @@ This is an HTTP handler module, so it can be used wherever `http.handlers` modul
 			"ipv4_prefix": 0,
 			"ipv6_prefix": 0,
 			"algorithm": "",
-			"max_keys": 0
+			"max_keys": 0,
+			"status": [],
+			"ban_duration": ""
 		}
 	],
 	"jitter": 0.0,
@@ -102,6 +98,13 @@ The `ipv4_prefix` and `ipv6_prefix` fields allow grouping rate limit keys by net
 Algorithm selects the rate limiting implementation for a zone: `ring_buffer` (default; exact, O(max_events) memory per key), `sliding_window` (~56 bytes per key, slight approximation), or `gcra` (~32 bytes per key, exact).
 
 Max keys bounds how many distinct keys (rate limiters) a zone holds in memory. The default is 100000.
+
+`status` enables **post-handler (status-triggered)** mode for a zone. It accepts exact HTTP status codes (e.g. `"401"`, `"403"`) and inclusive ranges (e.g. `"400-499"`). When `status` is set:
+- Before calling downstream handlers, the zone performs a read-only check and immediately rejects the request with HTTP 429 if the key is already over limit or banned (normal benign traffic does not allocate key entries).
+- Only when the downstream response (whether written to `http.ResponseWriter` or returned as a `caddyhttp.HandlerError`) matches a configured status code is an event recorded against the key.
+- Response capture preserves `http.Flusher`, `http.Hijacker`, `http.Pusher`, `io.ReaderFrom`, and `http.ResponseController` unwrapping for streaming and WebSockets, and adds zero wrapping overhead when no post-handler zone matches the request.
+
+`ban_duration` configures an optional lockout duration independent of `window`. In pre-handler mode, exceeding `max_events` (request `N+1`) arms the ban; in post-handler mode, the `N`th matching status response within `window` arms the ban so subsequent requests are blocked up-front. Active bans survive background sweeps until they expire, retries during a ban do not extend it, `Retry-After` reflects the remaining ban duration, and the detection window resets once the ban arms so clients start fresh after expiry.
 
 To enable distributed RL, set `distributed` to a non-null object. The default read and write intervals are 5s, but you should tune these for your individual deployments.
 
@@ -151,13 +154,15 @@ rate_limit {
 		match {
 			<matchers>
 		}
-		key         <string>
-		window      <duration>
-		events      <max_events>
-		ipv4_prefix <bits>
-		ipv6_prefix <bits>
-		algorithm   <ring_buffer|sliding_window|gcra>
-		max_keys    <int>
+		key          <string>
+		window       <duration>
+		events       <max_events>
+		ipv4_prefix  <bits>
+		ipv6_prefix  <bits>
+		algorithm    <ring_buffer|sliding_window|gcra>
+		max_keys     <int>
+		status       <code|min-max>...
+		ban_duration <duration>
 	}
 	distributed {
 		read_interval  <duration>
@@ -278,6 +283,57 @@ rate_limit {
 }
 
 respond "I'm behind the rate limiter!"
+```
+
+### Post-handler (status-triggered) limiting with ban lockout
+
+This example pairs a general pre-handler limit with a post-handler lockout zone that bans any client IP for 15 minutes after 10 `401`/`403` responses within 1 minute (catching both direct responses and `caddyhttp.HandlerError` returns such as `caddy-oidc`). Placing `auth_fail` first ensures banned clients are rejected immediately before consuming `general` quota:
+
+#### Caddyfile
+
+```
+rate_limit {
+	zone auth_fail {
+		key          {http.request.remote.host}
+		events       10
+		window       1m
+		ban_duration 15m
+		status       401 403
+	}
+	zone general {
+		key         {http.request.remote.host}
+		events      100
+		window      1m
+		ipv6_prefix 64
+		algorithm   gcra
+	}
+}
+```
+
+#### JSON
+
+```json
+{
+	"handler": "rate_limit",
+	"rate_limits": [
+		{
+			"zone_name": "auth_fail",
+			"key": "{http.request.remote.host}",
+			"window": "1m",
+			"max_events": 10,
+			"ban_duration": "15m",
+			"status": ["401", "403"]
+		},
+		{
+			"zone_name": "general",
+			"key": "{http.request.remote.host}",
+			"window": "1m",
+			"max_events": 100,
+			"ipv6_prefix": 64,
+			"algorithm": "gcra"
+		}
+	]
+}
 ```
 
 ### Network prefix rate limiting

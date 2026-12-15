@@ -461,7 +461,7 @@ func TestCapSweepTimeGated(t *testing.T) {
 	// Sub-second clock control: the gate is 1s, so expired entries that
 	// appear between two in-gate cap hits need sub-second windows.
 	setClock := func(offset time.Duration) {
-		now = func() time.Time { return time.Unix(referenceTime, 0).Add(offset) }
+		setNowFunc(func() time.Time { return time.Unix(referenceTime, 0).Add(offset) })
 	}
 
 	const maxKeys = 30

@@ -206,7 +206,7 @@ func TestGCRAReserveUnsynced(t *testing.T) {
 
 	mu := g.getLock()
 	mu.Lock()
-	g.reserveUnsynced()
+	g.reserveUnsynced(now())
 	count, _ := g.countUnsynced(now())
 	mu.Unlock()
 

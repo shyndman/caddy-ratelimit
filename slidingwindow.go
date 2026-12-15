@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// This file implements the two-window interpolated sliding window rate limiter.
 package caddyrl
 
 import (
@@ -35,6 +36,7 @@ type slidingWindowRateLimiter struct {
 	prevCount int
 	currCount int
 	currStart time.Time
+	banState
 }
 
 // newSlidingWindowRateLimiter creates a new sliding window rate limiter
@@ -60,7 +62,15 @@ func newSlidingWindowRateLimiter(maxEvents int, window time.Duration) *slidingWi
 func (s *slidingWindowRateLimiter) When() time.Duration {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	t := now()
+	if wait := s.checkUnsynced(t); wait > 0 {
+		return wait
+	}
+	s.reserveUnsynced(t)
+	return 0
+}
 
+func (s *slidingWindowRateLimiter) checkUnsynced(t time.Time) time.Duration {
 	if s.maxEvents == 0 {
 		return s.window // no events allowed
 	}
@@ -68,11 +78,10 @@ func (s *slidingWindowRateLimiter) When() time.Duration {
 		return 0 // all events allowed
 	}
 
-	s.advanceWindow()
+	s.advanceWindowAt(t)
 
-	count := s.weightedCount()
+	count := s.weightedCountAt(t)
 	if count < float64(s.maxEvents) {
-		s.currCount++
 		return 0
 	}
 
@@ -84,11 +93,11 @@ func (s *slidingWindowRateLimiter) When() time.Duration {
 		needed := float64(s.maxEvents) - float64(s.currCount)
 		if needed <= 0 {
 			// Current window alone exceeds limit; must wait for full window rotation
-			return s.currStart.Add(s.window).Sub(now())
+			return s.currStart.Add(s.window).Sub(t)
 		}
 		fraction := 1.0 - needed/float64(s.prevCount)
 		waitUntilElapsed := time.Duration(float64(s.window) * fraction)
-		elapsed := now().Sub(s.currStart)
+		elapsed := t.Sub(s.currStart)
 		wait := waitUntilElapsed - elapsed
 		if wait > 0 {
 			return wait
@@ -96,13 +105,19 @@ func (s *slidingWindowRateLimiter) When() time.Duration {
 	}
 
 	// Current window alone is at capacity
-	return s.currStart.Add(s.window).Sub(now())
+	return s.currStart.Add(s.window).Sub(t)
 }
 
-// advanceWindow rotates windows if the current one has expired.
+func (s *slidingWindowRateLimiter) resetUnsynced() {
+	s.prevCount = 0
+	s.currCount = 0
+	s.currStart = now()
+}
+
+// advanceWindowAt rotates windows if the current one has expired at time t.
 // NOT safe for concurrent use; must be called under s.mu.
-func (s *slidingWindowRateLimiter) advanceWindow() {
-	elapsed := now().Sub(s.currStart)
+func (s *slidingWindowRateLimiter) advanceWindowAt(t time.Time) {
+	elapsed := t.Sub(s.currStart)
 	if elapsed >= s.window {
 		// How many full windows have passed?
 		windowsPassed := int(elapsed / s.window)
@@ -117,10 +132,10 @@ func (s *slidingWindowRateLimiter) advanceWindow() {
 	}
 }
 
-// weightedCount returns the interpolated event count across the sliding window.
+// weightedCountAt returns the interpolated event count across the sliding window at time t.
 // NOT safe for concurrent use; must be called under s.mu.
-func (s *slidingWindowRateLimiter) weightedCount() float64 {
-	elapsed := now().Sub(s.currStart)
+func (s *slidingWindowRateLimiter) weightedCountAt(t time.Time) float64 {
+	elapsed := t.Sub(s.currStart)
 	if elapsed < 0 {
 		elapsed = 0
 	}
@@ -176,9 +191,13 @@ func (s *slidingWindowRateLimiter) Count(ref time.Time) (int, time.Time) {
 // countUnsynced is the lock-free version of Count.
 func (s *slidingWindowRateLimiter) countUnsynced(ref time.Time) (int, time.Time) {
 	var zeroTime time.Time
-	s.advanceWindow()
+	if s.window == 0 || s.maxEvents == 0 {
+		return 0, zeroTime
+	}
 
-	count := int(math.Ceil(s.weightedCount()))
+	s.advanceWindowAt(ref)
+
+	count := int(math.Ceil(s.weightedCountAt(ref)))
 	if count == 0 {
 		return 0, zeroTime
 	}
@@ -206,9 +225,12 @@ func (s *slidingWindowRateLimiter) countUnsynced(ref time.Time) (int, time.Time)
 	return count, oldestEvent
 }
 
-// reserveUnsynced makes a reservation without acquiring the lock.
-func (s *slidingWindowRateLimiter) reserveUnsynced() {
-	s.advanceWindow()
+// reserveUnsynced makes a reservation at time t without acquiring the lock.
+func (s *slidingWindowRateLimiter) reserveUnsynced(t time.Time) {
+	if s.maxEvents == 0 || s.window == 0 {
+		return
+	}
+	s.advanceWindowAt(t)
 	s.currCount++
 }
 

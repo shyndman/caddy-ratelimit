@@ -80,15 +80,15 @@ func TestApplyNetworkPrefix(t *testing.T) {
 const referenceTime = 1000000
 
 func initTime() {
-	now = func() time.Time {
+	setNowFunc(func() time.Time {
 		return time.Unix(referenceTime, 0)
-	}
+	})
 }
 
 func advanceTime(seconds int) {
-	now = func() time.Time {
+	setNowFunc(func() time.Time {
 		return time.Unix(referenceTime+int64(seconds), 0)
-	}
+	})
 }
 
 func assert429Response(t *testing.T, tester *caddytest.Tester, expectedRetryAfter int64) {
